@@ -1,0 +1,2 @@
+# Modal CLI and SDK for live/serve.sh. Python 3.11-3.15. Installed in .modal_venv, which the launchers use first.
+modal==1.7.1
