@@ -118,7 +118,7 @@ def session_options(initial, control):
 
 @app.function(**{**v1.B300, "max_containers": None, "volumes": VOLUMES},
               region=os.environ.get("WHICH", "us-east").split(","), timeout=4 * 3600,
-              single_use_containers=True, secrets=[modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", "")})])
+              single_use_containers=True, secrets=[modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR})])
 def server(run_id: str, k: int, hours: float, idle: float = 20):
     run = Path("/tmp/liverun")
     run.mkdir(parents=True)
