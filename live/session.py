@@ -524,6 +524,7 @@ class Session:
         if "ping" in m: self.link.send(wire.LOG, wire.ctrl(pong=m["ping"], at=now()))
         if "stop" in m: self.resting = True; self.said.clear(); self.stopped = True; self.pressed = []     # (the Mac lets go of everything held and takes the drawings away)
         if "after_action" in m: self.after = bool(m["after_action"])
+        if "shutdown" in m: self.shutdown = True                                      # (the app was closed with "stop the server too": the server stops once this session is saved)
         if "error" in m: self.errors.setdefault(m["act"], []).append(m["error"])
         if "clock" in m or "did" in m: self.log.append(dict(m, at=now()))             # the Mac's clocks, and when it carried out each step (viewer.py)
         if "did" in m and "done" in m:

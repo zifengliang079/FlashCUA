@@ -45,9 +45,15 @@ RUN = {"HF_HUB_OFFLINE": "1", "VLLM_ENGINE_READY_TIMEOUT_S": "1500", "Q4K_DIR": 
 # GPU=B300 or B200 (another chip version of the kernels: sm_103a against sm_100a); by default either, whichever Modal gives first; in the container, the GPU it is on
 GPU = os.environ.get("GPU", "any")
 if not modal.is_local():
-    try: GPU = "B200" if "B200" in subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=20).stdout else "B300"
+    try:
+        _name = subprocess.run(["nvidia-smi", "--query-gpu=name", "--format=csv,noheader"], capture_output=True, text=True, timeout=20).stdout
+        GPU = "B200" if "B200" in _name else "RTX-PRO-6000" if "RTX PRO 6000" in _name else "B300"
     except Exception: pass
-ARCHS = {"B300": ["103a"], "B200": ["100a"], "any": ["103a", "100a"]}[GPU]
+# B200+: Modal picks a B200 or a B300 and bills a B200. RTX-PRO-6000 (sm_120) cannot run the verify kernel: it is built but never loaded
+ARCHS = {"B300": ["103a"], "B200": ["100a"], "any": ["103a", "100a"], "B200+": ["103a", "100a"], "RTX-PRO-6000": ["103a"]}[GPU]
+if GPU == "RTX-PRO-6000":
+    ENV["VLLM_Q4_MONO"] = "0"                                      # stock vLLM decode, which has sm_120 kernels
+    ARGS[ARGS.index("--gpu-memory-utilization") + 1] = "0.85"      # 0.6 of 96 GB is less than the ~62 GiB the model takes
 
 image = (
     modal.Image.debian_slim(python_version="3.12")

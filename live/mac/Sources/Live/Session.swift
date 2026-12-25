@@ -87,6 +87,8 @@ final class Session {
         while true { lock.lock(); let next = acts[order]; lock.unlock(); guard let a = next, a.final else { break }; let k = order; order += 1; hands.run(.event("noop", [], [])) { done in self.lock.lock(); self.acted = k; var r = self.acts.removeValue(forKey: k)?.rec ?? a.rec; r["done"] = done; self.log.append(["act": r]); self.lock.unlock() } }
     }
     func stop() { hands.drop(); ctrl(["stop": true]); note(["stopped": Clock.ms()]) }
+    /// Ask the server to stop once this session is over, so the GPU stops billing.
+    func shutdown() { ctrl(["shutdown": true]) }
     // Detach synchronously before another session can start using the same hands.
     // A superseded connection that never started owns only the link.
     func close(inBackground: Bool = false) {

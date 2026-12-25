@@ -226,7 +226,30 @@ import SwiftUI
         else if mic { mute() }
         else { mic = true; hear() }
     }
-    func close() { if state == .off { NSApp.terminate(nil) } else { toggle() } }
+    /// ✕ and Quit while connected ask whether the server should stop too (default: yes), as it keeps billing until it does.
+    private enum Leave { case stopServer, keepServer, cancel }
+    private func askLeave() -> Leave {
+        NSApp.activate(ignoringOtherApps: true)
+        let a = NSAlert(); a.messageText = "Stop the Live server too?"
+        a.informativeText = "It keeps billing until it stops. Stop it unless you are coming back in the next few minutes."
+        a.addButton(withTitle: "Stop server"); a.addButton(withTitle: "Keep running"); a.addButton(withTitle: "Cancel")
+        switch a.runModal() { case .alertFirstButtonReturn: return .stopServer; case .alertSecondButtonReturn: return .keepServer; default: return .cancel }
+    }
+    func close() {
+        if state == .off { NSApp.terminate(nil); return }
+        let leave = session == nil ? Leave.keepServer : askLeave()
+        if leave == .cancel { return }
+        if leave == .stopServer { session?.shutdown() }
+        toggle()
+    }
+    func quit() {
+        if session == nil { NSApp.terminate(nil); return }
+        let leave = askLeave()
+        if leave == .cancel { return }
+        if leave == .stopServer { session?.shutdown() }
+        toggle()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { NSApp.terminate(nil) }
+    }
     func stop() {
         // Escape is global, including while the panel is paused. Only a
         // connection failure schedules a retry and can enter .lost.
@@ -338,7 +361,7 @@ struct Pill: View {
         .fixedSize().onGeometryChange(for: CGSize.self, of: { $0.size }) { s in if !preview { LiveApp.fit(s) } }
         .environment(\.colorScheme, .dark)
         .animation(.spring(response: 0.32, dampingFraction: 0.86), value: wide).animation(.spring(response: 0.3, dampingFraction: 0.8), value: working).animation(.easeOut(duration: 0.2), value: m.chip?.0).animation(.easeOut(duration: 0.2), value: m.result)
-        .contextMenu { Button("Quit Live") { NSApp.terminate(nil) } }
+        .contextMenu { Button("Quit Live") { m.quit() } }
     }
 }
 

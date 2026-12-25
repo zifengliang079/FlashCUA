@@ -20,6 +20,8 @@ CASES = [
     (DEV, {}),
     (LIVE, {"GPU": "B300", "LIVE_ASR": "0", "LIVE_QWEN_PROCESSOR": "/models/processor"}),
     (LIVE, {"GPU": "B200"}),
+    (LIVE, {"GPU": "B200+"}),
+    (LIVE, {"GPU": "RTX-PRO-6000"}),
     (LIVE, {"LIVE_MODEL": "inkling"}),
     (LIVE, {"LIVE_MODEL": "inkling", "SIZES": "[[1600,896]]"}),
     (LIVE, {"LIVE_MODEL": "deepseek"}),
@@ -75,7 +77,9 @@ def check_live(mod, mounts):
         assert sizes == [[1280, 736], [1920, 1088]]
         assert model.MODEL.endswith("Qwen4-35B-A3B-NVFP4")
         assert spec["method"] == "mtp" and spec["num_speculative_tokens"] == 5
-        assert model.ENV["VLLM_Q4_MONO"] == "1" and model.TOKENS == 6
+        small = os.getenv("GPU") == "RTX-PRO-6000"
+        assert model.ENV["VLLM_Q4_MONO"] == ("0" if small else "1") and model.TOKENS == 6
+        assert get("--gpu-memory-utilization") == ("0.85" if small else "0.6")
         assert model.COMMIT == (ROOT / "live/VLLM_BASE").read_text().strip()
     elif name == "inkling":
         assert gpu == "B300:2" and get("--tensor-parallel-size") == "2"

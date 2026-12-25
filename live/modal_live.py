@@ -117,7 +117,7 @@ def session_options(initial, control):
 
 
 @app.function(**{**v1.B300, "max_containers": None, "volumes": VOLUMES},
-              region=os.environ.get("WHICH", "us-east").split(","), timeout=4 * 3600,
+              region=None if os.environ.get("WHICH") in ("none", "any") else os.environ.get("WHICH", "us-east").split(","), timeout=4 * 3600,       # WHICH=none: no region, so no price multiplier (1.15x for "us", 1.75x for "us-east")
               single_use_containers=True, secrets=[modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR})])
 def server(run_id: str, k: int, hours: float, idle: float = 20):
     run = Path("/tmp/liverun")
@@ -151,6 +151,7 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
             if p.poll() is not None: yield dict(error="the server died:\n" + tail(60)); return
             if not seen and (run / "ready").exists(): seen = True; yield dict(ready=float((run / "ready").read_text()), log=tail(12))
             for f in sorted(run.glob("session*.json"))[sent:]: sent += 1; yield dict(session=json.loads(f.read_text()), log=tail(8), events=events(e.get("VLLM_RT_PROFILE_DIR")))
+            if (run / "shutdown").exists(): yield dict(log="the app asked the server to stop"); break      # (after this session's log was sent above)
             c = box.get(f"{run_id}/ctl") or {}
             if c.get("stop"): break
             used = run / "active"
@@ -252,6 +253,19 @@ def record_warmup(run_id, event, since):
         pass
 
 
+def record_session(run_id, saved, event):
+    """The run's trace in .temp/logs/<run id>/: one file per session with every turn (what the model thought and answered, its actions, timings), and the server's own log."""
+    try:
+        folder = ROOT / ".temp" / "logs" / run_id
+        folder.mkdir(parents=True, exist_ok=True)
+        turns = [{k: v for k, v in r.items() if k not in ("jpg", "asked")} if isinstance(r, dict) else r for r in event["session"]]
+        (folder / saved.name).write_text(json.dumps(turns, ensure_ascii=False, indent=1))
+        with (folder / "server.log").open("a") as f:
+            f.write(f"--- {saved.name} ---\n{event['log']}\n")
+    except OSError:
+        pass
+
+
 def run_live(n, hours, idle):
     if n < 1 or not 0 < hours <= 4 or not math.isfinite(idle) or idle < 0:
         raise ValueError("Require N >= 1, 0 < HOURS <= 4 and IDLE >= 0")
@@ -262,7 +276,15 @@ def run_live(n, hours, idle):
     start = time.monotonic()
 
     def say(text):
-        print(f"[{time.monotonic() - start:5.0f} s] {text}", flush=True)
+        line = f"[{time.monotonic() - start:5.0f} s] {text}"
+        print(line, flush=True)
+        try:
+            folder = ROOT / ".temp" / "logs" / run_id
+            folder.mkdir(parents=True, exist_ok=True)
+            with (folder / "launcher.log").open("a") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} {line}\n")
+        except OSError:
+            pass
 
     box[f"{run_id}/options"] = launch_options()
     best = None
@@ -284,6 +306,7 @@ def run_live(n, hours, idle):
                 say(f"ready (loaded in {event['ready']:.0f} s)\n{event['log']}\n  endpoint {relay}")
             elif "session" in event:
                 f = save_session(d, event["session"], event.get("events"))
+                record_session(run_id, f, event)
                 say(f"session saved: {f}\n{event['log']}")
             elif "error" in event:
                 raise SystemExit(event["error"])

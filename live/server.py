@@ -52,9 +52,15 @@ async def warm(engine, frames, session, sizes, opts=None):
         print(f"warm-up {w}x{h}: {len(L)} turns, first token after the frame: " + ", ".join(f"{x['first'] - (x['got'] or x['p']):.0f}" for x in L) + " ms", flush=True)
 
 
-async def touch(p):
-    """Shows that somebody is connected; without that the server stops by itself after a while."""
-    while True: p.touch(); await asyncio.sleep(5)
+async def touch(p, s):
+    """Shows that somebody is using it: p's time is the session's start, or its newest turn or spoken request; without that the server stops by itself after a while.
+    (A client that stays connected and says nothing no longer keeps it up.)"""
+    ms = lambda: time.perf_counter() * 1e3
+    started = ms(); p.touch()
+    while True:
+        last = max([started] + [e.get("end") or e.get("got") or 0 for e in list(s.log) if "text" in e or "sentence" in e])
+        at = time.time() - (ms() - last) / 1e3
+        os.utime(p, (at, at)); await asyncio.sleep(5)
 
 
 async def hear(run, s):
@@ -124,7 +130,7 @@ async def main(run, argv):
                 if impl is session: raise
                 print("Speech recognition unavailable", flush=True)
                 ears = None
-            beat = asyncio.create_task(touch(run / "active"))
+            beat = asyncio.create_task(touch(run / "active", s))
             async def newest():                                                        # a new connection (it knows the key) takes over: the old one may be dead without having said so
                 while links.empty() and not s.closed: await asyncio.sleep(.02)
                 s.closed = True; s.wake.set()
@@ -143,6 +149,7 @@ async def main(run, argv):
             tmp.write_text(json.dumps(s.log))
             tmp.replace(log)
             print(f"session {k} over: {len(s.log)} entries", flush=True)
+            if getattr(s, "shutdown", False): (run / "shutdown").touch(); print("the app asked the server to stop", flush=True)
             await asyncio.sleep(.5)
             link.close()
 
