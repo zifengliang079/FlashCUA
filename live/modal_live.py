@@ -239,6 +239,19 @@ def select_server(run_id, n, hours, idle, say):
     return best, candidates[best]["relay"], streams[best]
 
 
+def record_warmup(run_id, event, since):
+    """One line per server start in .temp/warmup.jsonl: how long the model took to load and to warm up."""
+    row = dict(at=time.strftime("%Y-%m-%dT%H:%M:%S%z"), run=run_id, model=os.getenv("LIVE_MODEL", "qwen4"), gpu=os.getenv("GPU", "any"),
+               loaded_s=round(event["ready"]), launch_to_ready_s=round(since), warmup=[l for l in event["log"].splitlines() if l.startswith("warm-up")])
+    try:
+        path = ROOT / ".temp" / "warmup.jsonl"
+        path.parent.mkdir(exist_ok=True)
+        with path.open("a") as f:
+            f.write(json.dumps(row) + "\n")
+    except OSError:
+        pass
+
+
 def run_live(n, hours, idle):
     if n < 1 or not 0 < hours <= 4 or not math.isfinite(idle) or idle < 0:
         raise ValueError("Require N >= 1, 0 < HOURS <= 4 and IDLE >= 0")
@@ -264,6 +277,7 @@ def run_live(n, hours, idle):
         while True:
             event = stream.get()
             if "ready" in event:
+                record_warmup(run_id, event, time.monotonic() - start)
                 tell_mac(relay)
                 write_private(endpoint, relay)
                 ready = True
