@@ -129,13 +129,18 @@ class AppRun:
         self.out = self.dir / "out.txt"
         self.out.touch(mode=0o600)
         self.match = f"{app}/Contents/MacOS/Live run --relay {relay}"
-        self.p = subprocess.Popen(["/usr/bin/open", "-n", "-W", "-a", str(app), "--stdout", str(self.out), "--stderr", str(self.out), "--env", "LIVE_KEY", "--args", *args],
-                                  env={**os.environ, "LIVE_KEY": key}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        self.errors = self.dir / "open.txt"            # what `open` itself says (it cannot launch the app, the app is damaged, ...)
+        with open(self.errors, "w") as err:
+            self.p = subprocess.Popen(["/usr/bin/open", "-n", "-W", "-a", str(app), "--stdout", str(self.out), "--stderr", str(self.out), "--env", "LIVE_KEY", "--args", *args],
+                                      env={**os.environ, "LIVE_KEY": key}, stdout=subprocess.DEVNULL, stderr=err)
 
     returncode = property(lambda self: self.p.returncode)
 
     def poll(self):
         return self.p.poll()
+
+    def wait(self):
+        return self.p.wait()
 
     def _signal(self, name):
         subprocess.run(["/usr/bin/pkill", f"-{name}", "-f", self.match], capture_output=True)
@@ -162,6 +167,9 @@ class AppRun:
             if finished and not chunk:
                 if rest:
                     yield rest
+                if pos == 0:                                    # Live printed nothing: say why `open` ended
+                    said = self.errors.read_text(errors="replace").strip()
+                    yield f"Live did not start (open exit {self.p.returncode}){': ' + said if said else ''}"
                 return
             time.sleep(0.2)
 
@@ -194,6 +202,7 @@ class Agent:
 
     def run_step(self, step):
         self.step_id, self.stopped = step["id"], False
+        print(f"step {step['id']} ({step['kind']}) claimed, launching Live via {self.launch}", flush=True)
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", step["instruction"], "--seconds", str(step["maxSeconds"]), "--until-done"]
@@ -207,10 +216,15 @@ class Agent:
                 stream = proc.stdout
             watchdog = threading.Timer(step["maxSeconds"] + 45, proc.kill)
             watchdog.start()
+            self.post(f"/agent/steps/{step['id']}/events", {"text": "starting Live on the Mac"})
             try:
                 for raw in stream:
                     line = scrub(raw.rstrip())
                     lines.append(line)
+                    if line.strip():
+                        print(f"  live: {line.strip()[:160]}", flush=True)           # `agent.sh log -f` shows what Live is doing
+                    if line.startswith("connected in"):
+                        self.post(f"/agent/steps/{step['id']}/events", {"text": "connected to the model, waiting for its first action"})
                     m = ACTION.match(line)
                     if m and time.time() - last_post >= EVENT_SECONDS and not END.search(line):
                         last_post = time.time()
@@ -221,8 +235,9 @@ class Agent:
             status, text = step_result(*parse_end(lines), self.stopped, tail_of(lines))
             if status == "failed":
                 print(f"step {step['id']} output (exit {proc.returncode}):", *lines[-8:], sep="\n  ", flush=True)
-        except OSError as exc:
-            status, text = "failed", f"could not run Live: {type(exc).__name__}"
+        except Exception as exc:                               # whatever it is, report the step and keep the agent alive
+            print(f"step {step['id']} crashed: {type(exc).__name__}: {exc}", flush=True)
+            status, text = "failed", f"the agent could not run the step: {type(exc).__name__}"
         finally:
             self.proc = None
             if isinstance(proc, AppRun):
