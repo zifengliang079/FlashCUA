@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Starts the live agent at login and restarts it if it exits. Copy to ~/Library/LaunchAgents/com.flashcua.agentd.plist, replace REPO with this
+     repository's path, then: launchctl load ~/Library/LaunchAgents/com.flashcua.agentd.plist . caffeinate keeps the display awake while it runs. -->
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key><string>com.flashcua.agentd</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/caffeinate</string><string>-d</string>
+        <string>/usr/bin/python3</string><string>REPO/live/agentd.py</string>
+    </array>
+    <key>WorkingDirectory</key><string>REPO</string>
+    <key>RunAtLoad</key><true/>
+    <key>KeepAlive</key><true/>
+    <key>StandardOutPath</key><string>/tmp/flashcua-agentd.log</string>
+    <key>StandardErrorPath</key><string>/tmp/flashcua-agentd.log</string>
+</dict>
+</plist>

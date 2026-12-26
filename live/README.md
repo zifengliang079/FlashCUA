@@ -97,16 +97,15 @@ The caller holds only the wake token. It can start and stop the server and read 
 
 ## Run tasks from Slack
 
-`live/slackd.py` listens to one private Slack channel (Socket Mode, so this Mac only connects out) and runs what an allowed person asks for.
+Slack is handled by the ElasticDash backend, not by this Mac. `live/agentd.py` is the Mac's side: it connects out to the backend over HTTPS with one key, claims one step at a time and runs it with `Live run`. It holds no Slack, Anthropic or Modal credential; the backend hands over the running server's relay and key with each step.
 
 ```
-python3 -m venv .slack_venv && .slack_venv/bin/pip install -r live/requirements-slack.txt
-.slack_venv/bin/python live/slackd.py
+python3 live/agentd.py
 ```
 
-Settings come from the environment or the repository's `.env` (gitignored): `SLACK_APP_TOKEN` (xapp-), `SLACK_BOT_TOKEN` (xoxb-), `SLACK_CHANNEL_ID`, `SLACK_MEMBER_ID` (allowed people, comma separated), `LIVE_WAKE_URL`, `LIVE_WAKE_TOKEN`. Optional: `SLACK_MAX_SECONDS` (300), `SLACK_SIZE` (1280x736), `LIVE_IDLE` (5), `SLACK_TRIAGE=off`, `SLACK_TRIAGE_MODEL`, `SLACK_AUTO_APPROVE=low`.
+Settings come from the environment or the repository's `.env` (gitignored): `LIVE_AGENT_URL` (`https://<backend>/api/live`) and `LIVE_AGENT_KEY` (the backend's `LIVE_AGENT_KEY`; use a separate key per environment). Optional: `LIVE_AGENT_NAME`, `LIVE_BIN`, `LIVE_SIZE` (1280x736). To start it at login, fill in `live/agentd.plist` and `launchctl load` it; it runs under `caffeinate -d`, and the Mac must stay logged in and unlocked with Live.app's permissions granted.
 
-A message from an allowed person is judged by `claude -p` (no tools, no MCP, empty directory; `live/triage_prompt.txt`), which answers `{perform, task, risk, reason}`. The refined task is posted in a thread; react :white_check_mark: to run it or :x: to cancel. Then `wake.py` starts the server, `Live run` does the task here, and the result goes back to the thread. `stop` ends the task and the server; `status` says what is going on. One task runs at a time. The terminal that starts it needs Screen Recording and Accessibility.
+In the live-ops channel: `/modal-start`, `/modal-stop`, `/modal-status` control the server; `/mac-status` shows whether this agent is online; `/mac-test` runs a one-step test (open the browser); `/job-status` and `/job-stop` show or stop the current run. The backend only starts a run when Modal is ready and this agent has sent a heartbeat in the last 45 seconds.
 
 ## Clients
 
