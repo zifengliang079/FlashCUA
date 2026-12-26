@@ -14,11 +14,29 @@ import SwiftUI
     @Published var typed = ""
     @Published var mic = true
     @Published var problem = ""
+    @Published var lostWhy = ""                               // why there is no connection (shown while the model is not available)
     @Published var level = 0.0                                // how loud the microphone is, 0...1
     @Published var result = "" { didSet { if !result.isEmpty { words = "" }; keepResult() } }   // what it did or found, once it is done: under the pill until the next request, or 20 s
     @Published var failed = false
     var listening: Bool { state != .off && mic }
-    var chip: (String, Bool)? { !problem.isEmpty ? (problem, true) : words.isEmpty ? nil : (words, false) }
+    /// Whether the model can be reached right now, for the dot and the placeholder of the chat box. Nil while paused: nothing is sent then.
+    enum Availability: Equatable { case ready, connecting, unavailable(String) }
+    static let noServer = "The model server is not running. Start it (Slack: /modal-start); Live connects by itself when it is up."
+    static let unreachable = "The model server did not answer. It may still be loading or have stopped; Live keeps trying."
+    static func availability(state: State, why: String) -> Availability? {
+        switch state {
+        case .off: return nil
+        case .connecting: return .connecting
+        case .ready, .working: return .ready
+        case .lost: return .unavailable(why.isEmpty ? noServer : why)
+        }
+    }
+    var availability: Availability? { Model.availability(state: state, why: lostWhy) }
+    var chip: (String, Bool)? {
+        if !problem.isEmpty { return (problem, true) }
+        if case .unavailable(let why)? = availability { return (why, true) }
+        return words.isEmpty ? nil : (words, false)
+    }
     private var fading: DispatchWorkItem?, resultFading: DispatchWorkItem?
     private(set) var pending: String?
     private func keepResult() { resultFading?.cancel(); guard !result.isEmpty else { return }; let w = DispatchWorkItem { [weak self] in MainActor.assumeIsolated { self?.result = "" } }; resultFading = w; DispatchQueue.main.asyncAfter(deadline: .now() + 20, execute: w) }
@@ -144,7 +162,7 @@ import SwiftUI
         guard state != .off else { return }
         let e = endpoint
         if !Model.allowsVoice(local: ears.local, endpoint: e) && mic { mute() }
-        guard let relay = opt("relay") ?? e["relay"] else { state = .lost; retry(); return }; state = .connecting; setenv("LIVE_KEY", e["key"] ?? "", 1)
+        guard let relay = opt("relay") ?? e["relay"] else { lostWhy = Model.noServer; state = .lost; retry(); return }; state = .connecting; setenv("LIVE_KEY", e["key"] ?? "", 1)
         let eyes = eyes, hands = hands!, epoch = connectionEpoch
         Task.detached {
             let s = Session(relay: relay, eyes: eyes, hands: hands)
@@ -156,7 +174,7 @@ import SwiftUI
             connection?.close(inBackground: true)
             return
         }
-        guard let s = connection else { state = .lost; retry(); return }
+        guard let s = connection else { lostWhy = Model.unreachable; state = .lost; retry(); return }
         session = s
         state = .ready
         ms = String(format: "%.0f ms away", s.rtt)
@@ -166,6 +184,7 @@ import SwiftUI
             guard let s, self.session === s else { return }
             self.session = nil
             s.close(inBackground: true)
+            self.lostWhy = Model.unreachable
             self.state = .lost
             self.retry()
         } }
@@ -307,13 +326,20 @@ struct Pill: View {
     private var wide: Bool { editing || !m.typed.isEmpty }
     private var working: Bool { m.state == .working }
     private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    private var prompt: String {
+        switch m.availability { case .connecting?: return "Connecting to the model..."; case .unavailable?: return "Model not available"; default: return "Control computer" }
+    }
     /// How wide a text is on one line, at most `most` (then it wraps): every text here gets a width of its own, or its height comes out as if it were one line.
     static func width(_ s: String, _ f: NSFont, most: CGFloat) -> CGFloat { min(most, ceil((s as NSString).boundingRect(with: CGSize(width: 100_000, height: 100_000), options: [.usesLineFragmentOrigin], attributes: [.font: f]).width) + 2) }
     var body: some View {
         GlassEffectContainer(spacing: 10) {
             VStack(spacing: 8) {
                 HStack(alignment: m.typed.count > 44 ? .bottom : .center, spacing: 10) {
-                    TextField("", text: $m.typed, prompt: Text("Control computer").foregroundStyle(.white.opacity(0.55)), axis: .vertical).textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white.opacity(0.92))
+                    if let a = m.availability {                 // is the model there? green: yes, amber: connecting, red: no
+                        Circle().fill(a == .ready ? Color.green : a == .connecting ? Color.yellow : Color.red).frame(width: 8, height: 8)
+                            .help(a == .ready ? "The model is available" : a == .connecting ? "Connecting to the model" : "The model is not available")
+                    }
+                    TextField("", text: $m.typed, prompt: Text(prompt).foregroundStyle(.white.opacity(0.55)), axis: .vertical).textFieldStyle(.plain).font(.system(size: 14)).foregroundStyle(.white.opacity(0.92))
                         .lineLimit(1...8).focused($focused).focusEffectDisabled().onSubmit { focused = false; m.send() }
                     Button { focused = false; m.micButton(); LiveApp.giveBackKeys() } label: {
                         ZStack {

@@ -59,4 +59,15 @@ final class PanelTests: XCTestCase {
             XCTAssertTrue(Model.allowsVoice(local: false, endpoint: [:])) // old servers
         }
     }
+
+    func testAvailabilityTellsWhetherTheModelCanBeReached() async {
+        await MainActor.run {
+            XCTAssertNil(Model.availability(state: .off, why: ""))                  // paused: nothing is sent
+            XCTAssertEqual(Model.availability(state: .connecting, why: ""), .connecting)
+            XCTAssertEqual(Model.availability(state: .ready, why: ""), .ready)
+            XCTAssertEqual(Model.availability(state: .working, why: ""), .ready)
+            XCTAssertEqual(Model.availability(state: .lost, why: ""), .unavailable(Model.noServer))
+            XCTAssertEqual(Model.availability(state: .lost, why: Model.unreachable), .unavailable(Model.unreachable))
+        }
+    }
 }

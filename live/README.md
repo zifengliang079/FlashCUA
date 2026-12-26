@@ -100,10 +100,12 @@ The caller holds only the wake token. It can start and stop the server and read 
 Slack is handled by the ElasticDash backend, not by this Mac. `live/agentd.py` is the Mac's side: it connects out to the backend over HTTPS with one key, claims one step at a time and runs it with `Live run`. It holds no Slack, Anthropic or Modal credential; the backend hands over the running server's relay and key with each step.
 
 ```
-python3 live/agentd.py
+live/agent.sh start        # in the background; also: stop | restart | status | log [-f]
 ```
 
-Settings come from the environment or the repository's `.env` (gitignored): `LIVE_AGENT_URL` (`https://<backend>/api/live`) and `LIVE_AGENT_KEY` (the backend's `LIVE_AGENT_KEY`; use a separate key per environment). Optional: `LIVE_AGENT_NAME`, `LIVE_BIN`, `LIVE_SIZE` (1280x736). To start it at login, fill in `live/agentd.plist` and `launchctl load` it; it runs under `caffeinate -d`, and the Mac must stay logged in and unlocked with Live.app's permissions granted.
+`live/agent.sh` keeps the agent's process id and log in `~/live` (`agentd.pid`, `agentd.log`), keeps the display awake while it runs, refuses to start a second copy, and `status` shows whether it runs, which settings are present and the last log lines. To run it in the foreground instead: `python3 live/agentd.py`.
+
+Settings come from the environment or the repository's `.env` (gitignored): `LIVE_AGENT_URL` (`https://<backend>/api/live`) and `LIVE_AGENT_KEY` (the backend's `LIVE_AGENT_KEY`; use a separate key per environment). Optional: `LIVE_AGENT_NAME`, `LIVE_BIN`, `LIVE_SIZE` (1280x736), `LIVE_ENDPOINT_SYNC=0`. While it runs, the agent also keeps `~/live/endpoint.json` (what the Live panel connects to) in step with the server: the address once Modal is ready, no file otherwise, so `/modal-start` alone is enough for the panel; no `wake.py` needed. To start it at login, fill in `live/agentd.plist` and `launchctl load` it (then do not also use `agent.sh start`); the Mac must stay logged in and unlocked with Live.app's permissions granted.
 
 In the live-ops channel: `/modal-start`, `/modal-stop`, `/modal-status` control the server; `/mac-status` shows whether this agent is online; `/mac-test` runs a one-step test (open the browser); `/job-status` and `/job-stop` show or stop the current run. The backend only starts a run when Modal is ready and this agent has sent a heartbeat in the last 45 seconds.
 

@@ -9,11 +9,14 @@ to run and hands over the relay and key of the running server with each step.
   heartbeat (every 15 s; the answer says whether the run was stopped) | claim (waits up to 20 s for a step) -> Live run -> events -> complete
 
 Settings come from the environment or the repository's .env: LIVE_AGENT_URL (https://<backend>/api/live), LIVE_AGENT_KEY.
-Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1280x736).
+Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1280x736), LIVE_ENDPOINT_SYNC=0 (do not touch ~/live/endpoint.json).
+
+The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
 import json
 import os
 import re
+import signal
 import socket
 import subprocess
 import sys
@@ -27,6 +30,7 @@ ROOT = Path(__file__).resolve().parent.parent
 END = re.compile(r'\b(done|fail)!"((?:[^"\\]|\\.)*)"')
 ACTION = re.compile(r"^\s*\d+\s+\d+\s+(.+)$")
 HEARTBEAT_SECONDS, EVENT_SECONDS = 15, 5
+ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel looks for the server
 
 
 def load_env(path):
@@ -67,7 +71,41 @@ def parse_end(lines):
     return found.group(1), text
 
 
-def step_result(kind, text, stopped):
+def why(exc):
+    """What went wrong, short: the HTTP status for an answer the backend refused (404 route missing, 401 key, 500 server), else the error type."""
+    return f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+
+
+def tail_of(lines, n=4, limit=400):
+    """The last few output lines of Live, for a run that ended without done!/fail!: usually the reason it could not start."""
+    return " | ".join(l.strip() for l in lines[-n:] if l.strip())[-limit:]
+
+
+def apply_endpoint(result, path=ENDPOINT):
+    """Keep the panel's endpoint file in step with the backend: the address while the server is ready, no file otherwise.
+    Returns what it did: "wrote", "removed", "same" or "none"."""
+    if result.get("state") == "ready" and result.get("relay") and result.get("key"):
+        want = {"relay": result["relay"], "key": result["key"]}
+        try:
+            if json.loads(path.read_text()) == want:
+                return "same"
+        except (OSError, ValueError):
+            pass
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump(want, f)
+        os.replace(tmp, path)
+        return "wrote"
+    try:
+        path.unlink()
+        return "removed"
+    except FileNotFoundError:
+        return "none"
+
+
+def step_result(kind, text, stopped, tail=""):
     """The status and text reported for a finished step."""
     if stopped:
         return "stopped", "Stopped on request."
@@ -75,12 +113,12 @@ def step_result(kind, text, stopped):
         return "done", text
     if kind == "fail":
         return ("needs_human", text[6:].strip() or text) if text.lower().startswith("human:") else ("failed", text)
-    return "failed", "Ended without a result (time limit, or the connection was lost)."
+    return "failed", "Ended without a result (time limit, or the connection was lost)." + (f" Live said: {tail}" if tail else "")
 
 
 class Agent:
-    def __init__(self, backend, live_bin, size):
-        self.api, self.live_bin, self.size = backend, live_bin, size
+    def __init__(self, backend, live_bin, size, sync=True):
+        self.api, self.live_bin, self.size, self.sync = backend, live_bin, size, sync
         self.step_id, self.proc, self.stopped = None, None, False
 
     def heartbeats(self):
@@ -91,7 +129,14 @@ class Agent:
                     if self.proc and self.proc.poll() is None:
                         self.proc.terminate()
             except (OSError, ValueError) as exc:
-                print("heartbeat failed:", type(exc).__name__, flush=True)
+                print("heartbeat failed:", why(exc), flush=True)
+            if self.sync:
+                try:
+                    did = apply_endpoint(self.api.call("/agent/endpoint", {"name": self.api.name}, 20))
+                    if did in ("wrote", "removed"):
+                        print(f"endpoint file {did}", flush=True)
+                except (OSError, ValueError) as exc:
+                    print("endpoint sync failed:", why(exc), flush=True)
             time.sleep(HEARTBEAT_SECONDS)
 
     def run_step(self, step):
@@ -116,7 +161,9 @@ class Agent:
                 proc.wait()
             finally:
                 watchdog.cancel()
-            status, text = step_result(*parse_end(lines), self.stopped)
+            status, text = step_result(*parse_end(lines), self.stopped, tail_of(lines))
+            if status == "failed":
+                print(f"step {step['id']} output (exit {proc.returncode}):", *lines[-8:], sep="\n  ", flush=True)
         except OSError as exc:
             status, text = "failed", f"could not run Live: {type(exc).__name__}"
         finally:
@@ -130,7 +177,7 @@ class Agent:
             try:
                 return self.api.call(path, body, 20)
             except (OSError, ValueError) as exc:
-                print(f"{path} failed:", type(exc).__name__, flush=True)
+                print(f"{path} failed:", why(exc), flush=True)
                 time.sleep(2 * (attempt + 1))
 
     def loop(self):
@@ -141,7 +188,7 @@ class Agent:
                 step = self.api.call("/agent/claim", {"name": self.api.name}, 40).get("step")
                 delay = 1
             except (OSError, ValueError) as exc:
-                print("claim failed:", type(exc).__name__, f"(retry in {delay} s)", flush=True)
+                print("claim failed:", why(exc), f"(retry in {delay} s)", flush=True)
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
                 continue
@@ -162,7 +209,15 @@ def main():
     if not live_bin.exists():
         raise SystemExit(f"No Live binary at {live_bin}: build it (live/mac/bundle.sh) or set LIVE_BIN")
     print(f"agent {name} connecting to {env['LIVE_AGENT_URL']}", flush=True)
-    Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736")).loop()
+    agent = Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736"), env.get("LIVE_ENDPOINT_SYNC") != "0")
+
+    def terminate(*_):                                         # live/agent.sh stop: do not leave a Live run behind
+        if agent.proc and agent.proc.poll() is None:
+            agent.proc.terminate()
+        raise SystemExit(0)
+
+    signal.signal(signal.SIGTERM, terminate)
+    agent.loop()
 
 
 if __name__ == "__main__":
