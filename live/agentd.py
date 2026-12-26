@@ -9,17 +9,20 @@ to run and hands over the relay and key of the running server with each step.
   heartbeat (every 15 s; the answer says whether the run was stopped) | claim (waits up to 20 s for a step) -> Live run -> events -> complete
 
 Settings come from the environment or the repository's .env: LIVE_AGENT_URL (https://<backend>/api/live), LIVE_AGENT_KEY.
-Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1280x736), LIVE_ENDPOINT_SYNC=0 (do not touch ~/live/endpoint.json).
+Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1280x736), LIVE_ENDPOINT_SYNC=0 (do not touch ~/live/endpoint.json),
+LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply).
 
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
 import json
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -116,9 +119,59 @@ def step_result(kind, text, stopped, tail=""):
     return "failed", "Ended without a result (time limit, or the connection was lost)." + (f" Live said: {tail}" if tail else "")
 
 
+class AppRun:
+    """`Live run` started through macOS `open`, so it runs as Live.app itself and the permissions granted to Live.app apply. A child of this
+    script would get the permissions of the program that started the script (Terminal, python), which are not Live's. Output goes to a private
+    file that is read as it grows; the key goes to the app by name (`--env LIVE_KEY`), so it is not in any command line."""
+
+    def __init__(self, app, args, key, relay):
+        self.dir = Path(tempfile.mkdtemp(prefix="agentd"))
+        self.out = self.dir / "out.txt"
+        self.out.touch(mode=0o600)
+        self.match = f"{app}/Contents/MacOS/Live run --relay {relay}"
+        self.p = subprocess.Popen(["/usr/bin/open", "-n", "-W", "-a", str(app), "--stdout", str(self.out), "--stderr", str(self.out), "--env", "LIVE_KEY", "--args", *args],
+                                  env={**os.environ, "LIVE_KEY": key}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    returncode = property(lambda self: self.p.returncode)
+
+    def poll(self):
+        return self.p.poll()
+
+    def _signal(self, name):
+        subprocess.run(["/usr/bin/pkill", f"-{name}", "-f", self.match], capture_output=True)
+
+    def terminate(self):
+        self._signal("TERM")
+        self.p.terminate()
+
+    def kill(self):
+        self._signal("KILL")
+        self.p.kill()
+
+    def lines(self):
+        pos, rest = 0, ""
+        while True:
+            finished = self.p.poll() is not None
+            with open(self.out, errors="replace") as f:
+                f.seek(pos)
+                chunk = f.read()
+                pos = f.tell()
+            rest += chunk
+            *whole, rest = rest.split("\n")
+            yield from whole
+            if finished and not chunk:
+                if rest:
+                    yield rest
+                return
+            time.sleep(0.2)
+
+    def cleanup(self):
+        shutil.rmtree(self.dir, ignore_errors=True)
+
+
 class Agent:
-    def __init__(self, backend, live_bin, size, sync=True):
-        self.api, self.live_bin, self.size, self.sync = backend, live_bin, size, sync
+    def __init__(self, backend, live_bin, size, sync=True, launch="app"):
+        self.api, self.live_bin, self.size, self.sync, self.launch = backend, live_bin, size, sync, launch
         self.step_id, self.proc, self.stopped = None, None, False
 
     def heartbeats(self):
@@ -143,15 +196,19 @@ class Agent:
         self.step_id, self.stopped = step["id"], False
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
-        cmd = [str(self.live_bin), "run", "--relay", step["relay"], "--size", self.size, "--say", step["instruction"],
-               "--seconds", str(step["maxSeconds"]), "--until-done"]
-        lines, last_post = [], 0.0
+        args = ["run", "--relay", step["relay"], "--size", self.size, "--say", step["instruction"], "--seconds", str(step["maxSeconds"]), "--until-done"]
+        lines, last_post, proc = [], 0.0, None
         try:
-            proc = self.proc = subprocess.Popen(cmd, env={**os.environ, "LIVE_KEY": step["key"]}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            if self.launch == "app":
+                proc = self.proc = AppRun(self.live_bin.parents[2], args, step["key"], step["relay"])
+                stream = proc.lines()
+            else:
+                proc = self.proc = subprocess.Popen([str(self.live_bin), *args], env={**os.environ, "LIVE_KEY": step["key"]}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                stream = proc.stdout
             watchdog = threading.Timer(step["maxSeconds"] + 45, proc.kill)
             watchdog.start()
             try:
-                for raw in proc.stdout:
+                for raw in stream:
                     line = scrub(raw.rstrip())
                     lines.append(line)
                     m = ACTION.match(line)
@@ -168,6 +225,8 @@ class Agent:
             status, text = "failed", f"could not run Live: {type(exc).__name__}"
         finally:
             self.proc = None
+            if isinstance(proc, AppRun):
+                proc.cleanup()
         self.post(f"/agent/steps/{step['id']}/complete", {"status": status, "text": scrub(text)[:4000]}, retries=5)
         self.step_id = None
         print(f"step {step['id']} ({step['kind']}): {status}", flush=True)
@@ -208,8 +267,10 @@ def main():
     live_bin = Path(env.get("LIVE_BIN") or ROOT / "live/mac/Live.app/Contents/MacOS/Live")
     if not live_bin.exists():
         raise SystemExit(f"No Live binary at {live_bin}: build it (live/mac/bundle.sh) or set LIVE_BIN")
+    # Through Live.app when it is an app bundle (macOS permissions are Live.app's); LIVE_LAUNCH=direct runs the binary as a child of this script.
+    launch = env.get("LIVE_LAUNCH") or ("app" if live_bin.parents[1].name == "Contents" and Path("/usr/bin/open").exists() else "direct")
     print(f"agent {name} connecting to {env['LIVE_AGENT_URL']}", flush=True)
-    agent = Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736"), env.get("LIVE_ENDPOINT_SYNC") != "0")
+    agent = Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736"), env.get("LIVE_ENDPOINT_SYNC") != "0", launch)
 
     def terminate(*_):                                         # live/agent.sh stop: do not leave a Live run behind
         if agent.proc and agent.proc.poll() is None:
