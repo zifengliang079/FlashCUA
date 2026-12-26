@@ -34,6 +34,13 @@ END = re.compile(r'\b(done|fail)!"((?:[^"\\]|\\.)*)"')
 ACTION = re.compile(r"^\s*\d+\s+\d+\s+(.+)$")
 HEARTBEAT_SECONDS, EVENT_SECONDS = 15, 5
 ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel looks for the server
+IDLE_LOG_SECONDS = 60                                  # while waiting for work, say so this often (shows the claim loop is alive)
+
+_print = print
+
+
+def print(*args, **kw):                                # every log line starts with the time (agentd.log has no other clock)
+    _print(time.strftime("%H:%M:%S"), *args, **kw)
 
 
 def load_env(path):
@@ -122,7 +129,8 @@ def step_result(kind, text, stopped, tail=""):
 class AppRun:
     """`Live run` started through macOS `open`, so it runs as Live.app itself and the permissions granted to Live.app apply. A child of this
     script would get the permissions of the program that started the script (Terminal, python), which are not Live's. Output goes to a private
-    file that is read as it grows; the key goes to the app by name (`--env LIVE_KEY`), so it is not in any command line."""
+    file that is read as it grows. The key goes as `--env LIVE_KEY=<key>`: `open` does not pass a bare `--env LIVE_KEY` on (Live then sends an empty key and the
+    relay hangs up), so for the length of the run the key is in this user's process list, like the relay address next to it. It is a per-server key."""
 
     def __init__(self, app, args, key, relay):
         self.dir = Path(tempfile.mkdtemp(prefix="agentd"))
@@ -131,8 +139,8 @@ class AppRun:
         self.match = f"{app}/Contents/MacOS/Live run --relay {relay}"
         self.errors = self.dir / "open.txt"            # what `open` itself says (it cannot launch the app, the app is damaged, ...)
         with open(self.errors, "w") as err:
-            self.p = subprocess.Popen(["/usr/bin/open", "-n", "-W", "-a", str(app), "--stdout", str(self.out), "--stderr", str(self.out), "--env", "LIVE_KEY", "--args", *args],
-                                      env={**os.environ, "LIVE_KEY": key}, stdout=subprocess.DEVNULL, stderr=err)
+            self.p = subprocess.Popen(["/usr/bin/open", "-n", "-W", "-a", str(app), "--stdout", str(self.out), "--stderr", str(self.out), "--env", f"LIVE_KEY={key}", "--args", *args],
+                                      stdout=subprocess.DEVNULL, stderr=err)
 
     returncode = property(lambda self: self.p.returncode)
 
@@ -181,16 +189,24 @@ class Agent:
     def __init__(self, backend, live_bin, size, sync=True, launch="app"):
         self.api, self.live_bin, self.size, self.sync, self.launch = backend, live_bin, size, sync, launch
         self.step_id, self.proc, self.stopped = None, None, False
+        self.reachable = None                                  # None until the first heartbeat; then whether the backend answered
 
     def heartbeats(self):
         while True:
             try:
-                if self.api.call("/agent/heartbeat", {"name": self.api.name, "stepId": self.step_id}, 15).get("stop") and self.step_id:
+                answer = self.api.call("/agent/heartbeat", {"name": self.api.name, "stepId": self.step_id}, 15)
+                if not self.reachable:
+                    print(f"backend reachable: heartbeat ok as {self.api.name}" + ("" if self.reachable is None else " (recovered)"), flush=True)
+                self.reachable = True
+                if answer.get("stop") and self.step_id:
+                    print(f"stop requested for step {self.step_id}: terminating Live", flush=True)
                     self.stopped = True
                     if self.proc and self.proc.poll() is None:
                         self.proc.terminate()
             except (OSError, ValueError) as exc:
-                print("heartbeat failed:", why(exc), flush=True)
+                if self.reachable is not False:
+                    print("heartbeat failed:", why(exc), "(repeats are not logged until it recovers)", flush=True)
+                self.reachable = False
             if self.sync:
                 try:
                     did = apply_endpoint(self.api.call("/agent/endpoint", {"name": self.api.name}, 20))
@@ -256,18 +272,23 @@ class Agent:
 
     def loop(self):
         threading.Thread(target=self.heartbeats, daemon=True).start()
-        delay = 1
+        delay, polls, since = 1, 0, time.time()
         while True:
             try:
                 step = self.api.call("/agent/claim", {"name": self.api.name}, 40).get("step")
-                delay = 1
+                delay, polls = 1, polls + 1
+                if not step and time.time() - since >= IDLE_LOG_SECONDS:
+                    print(f"waiting for work ({polls} claim polls, none had a step)", flush=True)
+                    polls, since = 0, time.time()
             except (OSError, ValueError) as exc:
                 print("claim failed:", why(exc), f"(retry in {delay} s)", flush=True)
                 time.sleep(delay)
                 delay = min(delay * 2, 60)
                 continue
             if step:
+                print(f"claimed step {step['id']} of run {step['runId']}: {step['instruction'][:120]!r} (limit {step['maxSeconds']} s)", flush=True)
                 self.run_step(step)
+                polls, since = 0, time.time()
 
 
 def main():
