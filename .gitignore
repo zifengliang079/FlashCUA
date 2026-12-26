@@ -95,6 +95,9 @@ __pycache__/
 !/inkling/tinker/
 /inkling/tinker/*
 !/inkling/tinker/*.py
+!/venus/
+/venus/*
+!/venus/*.py
 !/deepseek/
 /deepseek/*
 !/deepseek/*.py

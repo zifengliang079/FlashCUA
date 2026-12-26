@@ -29,9 +29,9 @@ PYEOF
 case "${1:-serve}" in
   serve)
     case "${LIVE_MODEL:-qwen4}" in
-      qwen4|glimmer|inkling) ;;
+      qwen4|venus|glimmer|inkling) ;;
       deepseek) [[ "${DS_TP:-4}" =~ ^(2|4)$ ]] || { echo "DS_TP must be 2 or 4" >&2; exit 2; } ;;
-      *) echo "LIVE_MODEL must be qwen4, inkling, deepseek, or glimmer" >&2; exit 2 ;;
+      *) echo "LIVE_MODEL must be qwen4, venus, inkling, deepseek, or glimmer" >&2; exit 2 ;;
     esac
     "$L/net/build.sh" -q
     if [[ ! -s "$L/.run/key" ]]; then

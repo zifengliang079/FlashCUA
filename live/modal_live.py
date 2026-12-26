@@ -18,12 +18,13 @@ if modal.is_local():
     from tools.prepare import set_live_source
     from tools.live_control import probe, save_session, tell_mac, write_private
     model = os.getenv("LIVE_MODEL", "qwen4")
-    if model not in ("qwen4", "glimmer", "inkling", "deepseek"):
+    if model not in ("qwen4", "venus", "glimmer", "inkling", "deepseek"):
         raise ValueError(f"Unsupported LIVE_MODEL: {model}")
     if model != "glimmer":
         set_live_source("deepseek" if model == "deepseek" else "live")
 GLIMMER = os.environ.get("LIVE_MODEL") == "glimmer" if modal.is_local() else Path("/glive/live_g.py").exists()     # LIVE_MODEL=glimmer: Muse Glimmer 1.5
 INKLING = os.environ.get("LIVE_MODEL") == "inkling" if modal.is_local() else Path("/ilive/live_i.py").exists()     # LIVE_MODEL=inkling: Inkling 2 Small on two B300s
+VENUS = os.environ.get("LIVE_MODEL") == "venus" if modal.is_local() else Path("/vlive/live_v.py").exists()     # LIVE_MODEL=venus: Agent-Venus-35BA3B, NVFP4, on v1's image
 DEEPSEEK = os.environ.get("LIVE_MODEL") == "deepseek" if modal.is_local() else Path("/dlive/live_d.py").exists()     # LIVE_MODEL=deepseek: DeepSeek-V4.1-Flash-1214 on four B300s by default
 if DEEPSEEK:
     sys.path[:0] = [str(HERE / "../deepseek"), str(HERE / "../v1")] if modal.is_local() else ["/dlive", "/v1"]
@@ -31,6 +32,9 @@ if DEEPSEEK:
 elif INKLING:
     sys.path[:0] = [str(HERE / "../inkling"), str(HERE / "../v1")] if modal.is_local() else ["/ilive", "/v1"]
     import live_i as v1                                           # v1's image; Inkling 2 Small, tensor parallel over two B300s
+elif VENUS:
+    sys.path[:0] = [str(HERE / "../venus"), str(HERE / "../v1")] if modal.is_local() else ["/vlive", "/v1"]
+    import live_v as v1                                           # v1's image and settings, the Agent-Venus checkpoint, stock decode
 elif GLIMMER:
     sys.path.insert(0, str(HERE / "../glimmer") if modal.is_local() else "/glive")
     import live_g as v1                                           # modal_g.py's image (glimmer/vllm.patch and our kernels) and its fastest settings
@@ -42,6 +46,8 @@ DEEPSEEK_FILES = ("deepseek/mac_policy.py", "deepseek/compact_dsml.py", "deepsee
 image = v1.image
 if modal.is_local() and GLIMMER:
     image = image.add_local_file(str(HERE / "../glimmer/modal_g.py"), "/glive/modal_g.py").add_local_file(str(HERE / "../glimmer/live_g.py"), "/glive/live_g.py")
+if modal.is_local() and VENUS:
+    image = image.add_local_file(str(HERE / "../venus/live_v.py"), "/vlive/live_v.py")
 if modal.is_local() and INKLING:
     image = image.add_local_file(str(HERE / "../inkling/live_i.py"), "/ilive/live_i.py")
 if modal.is_local() and DEEPSEEK:
@@ -116,10 +122,36 @@ def session_options(initial, control):
     return {**initial, **control.get("options", {})}
 
 
-@app.function(**{**v1.B300, "max_containers": None, "volumes": VOLUMES},
-              region=None if os.environ.get("WHICH") in ("none", "any") else os.environ.get("WHICH", "us-east").split(","), timeout=4 * 3600,       # WHICH=none: no region, so no price multiplier (1.15x for "us", 1.75x for "us-east")
-              single_use_containers=True, secrets=[modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR})])
+LAUNCH_OPTIONS = json.dumps(launch_options()) if modal.is_local() else "{}"     # for `host`: the launch settings travel with the deployed app
+WORKER = {**v1.B300, "max_containers": None, "volumes": VOLUMES,
+          "region": None if os.environ.get("WHICH") in ("none", "any") else os.environ.get("WHICH", "us-east").split(","), "timeout": 4 * 3600,       # WHICH=none: no region, so no price multiplier (1.15x for "us", 1.75x for "us-east")
+          "single_use_containers": True, "secrets": [modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR, "LIVE_OPTIONS": LAUNCH_OPTIONS, "VENUS_SPEC": os.environ.get("VENUS_SPEC", "1")})]}
+
+
+@app.function(**WORKER)
 def server(run_id: str, k: int, hours: float, idle: float = 20):
+    yield from server_events(run_id, k, hours, idle)
+
+
+@app.function(**WORKER)
+def host(run_id: str, key: str, hours: float = 1.0, idle: float = 20.0):
+    run_host(run_id, key, hours, idle)
+
+
+def run_host(run_id, key, hours, idle):
+    """One server with no launcher machine, started by live/modal_wake.py. Its progress goes to the Dict, under <run id>/."""
+    box[f"{run_id}/options"] = json.loads(os.environ["LIVE_OPTIONS"])
+    box[f"{run_id}/0"] = True                                      # (a single worker, so nothing to compare it with)
+    try:
+        for event in server_events(run_id, 0, hours, idle, key):
+            if "relay" in event: box[f"{run_id}/relay"] = event["relay"]
+            elif "ready" in event: box[f"{run_id}/ready"] = time.time()
+            elif "error" in event: box[f"{run_id}/error"] = event["error"]
+    finally:
+        box[f"{run_id}/stopped"] = time.time()
+
+
+def server_events(run_id, k, hours, idle=20, key=""):
     run = Path("/tmp/liverun")
     run.mkdir(parents=True)
     opts = box.get(f"{run_id}/options", {})
@@ -127,7 +159,7 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
     a = engine_args(opts.pop("maxlen", None))
     e = {**os.environ, **v1.RUN, **v1.ENV, "CUDA_HOME": v1.CUDA,
          "LIBRARY_PATH": f"{v1.CUDA}/lib", "PATH": f"{v1.V}/bin:{v1.CUDA}/bin:" + os.environ["PATH"],
-         "LIVENET": "/livenet.so", "PYTHONUNBUFFERED": "1", **opts.pop("env", {})}
+         "LIVENET": "/livenet.so", "PYTHONUNBUFFERED": "1", **opts.pop("env", {}), **({"LIVE_KEY": key} if key else {})}
     if directory := e.get("VLLM_RT_PROFILE_DIR"):
         Path(directory).mkdir(parents=True, exist_ok=True)
     def publish(path, data):
@@ -145,11 +177,18 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
         while verdict is None and time.time() - t0 < 120: verdict = box.get(f"{run_id}/{k}"); time.sleep(.1)
         if not verdict: p.kill(); return
         (run / "go").touch()
-        seen, sent, ver = False, 0, None
+        seen, sent, ver, last_log, beat = False, 0, None, None, 0
         while time.time() - t0 < hours * 3600:
             time.sleep(.5)
-            if p.poll() is not None: yield dict(error="the server died:\n" + tail(60)); return
-            if not seen and (run / "ready").exists(): seen = True; yield dict(ready=float((run / "ready").read_text()), log=tail(12))
+            if time.time() - beat > 5: beat = time.time(); box[f"{run_id}/beat"] = beat        # (how the wake endpoint tells a running server from a lost one)
+            if p.poll() is not None:
+                died = tail(400); print("the server died:\n" + died, flush=True)      # (the root cause is far above the last lines: the traceback is of the engine's parent)
+                yield dict(error="the server died:\n" + died); return
+            if not seen and (run / "ready").exists():
+                seen = True; yield dict(ready=float((run / "ready").read_text()), log=tail(12))
+                if hasattr(v1, "save_cache"):                      # (after the yield: the wake endpoint need not wait for it)
+                    try: v1.save_cache()
+                    except Exception as exc: print(f"kernel cache not saved: {exc!r}", flush=True)
             for f in sorted(run.glob("session*.json"))[sent:]: sent += 1; yield dict(session=json.loads(f.read_text()), log=tail(8), events=events(e.get("VLLM_RT_PROFILE_DIR")))
             if (run / "shutdown").exists(): yield dict(log="the app asked the server to stop"); break      # (after this session's log was sent above)
             c = box.get(f"{run_id}/ctl") or {}
@@ -165,7 +204,7 @@ def server(run_id: str, k: int, hours: float, idle: float = 20):
                     if x.read_text() != text:
                         publish(x, text)
                 publish(run / "options.json", json.dumps(session_options(opts, c)))
-            if c.get("log") and c["log"] != getattr(server, "_l", None): server._l = c["log"]; yield dict(log=tail(60))
+            if c.get("log") and c["log"] != last_log: last_log = c["log"]; yield dict(log=tail(60))
         p.terminate(); yield dict(stopped=True)
 
 

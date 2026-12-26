@@ -14,6 +14,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 LIVE = "live/modal_live.py"
+WAKE = "live/modal_wake.py"
 DEV = "deepseek/dev.py"
 CASES = [
     (LIVE, {}),
@@ -22,6 +23,7 @@ CASES = [
     (LIVE, {"GPU": "B200"}),
     (LIVE, {"GPU": "B200+"}),
     (LIVE, {"GPU": "RTX-PRO-6000"}),
+    (LIVE, {"LIVE_MODEL": "venus", "GPU": "RTX-PRO-6000", "LIVE_ASR": "0"}),
     (LIVE, {"LIVE_MODEL": "inkling"}),
     (LIVE, {"LIVE_MODEL": "inkling", "SIZES": "[[1600,896]]"}),
     (LIVE, {"LIVE_MODEL": "deepseek"}),
@@ -35,7 +37,7 @@ inkling/download.py inkling/modal_i.py inkling/replay.py
 inkling/tinker/modal_stock.py inkling/tinker/modal_tinker.py
 deepseek/download.py deepseek/modal_d.py deepseek/replay.py
 asr/modal_asr.py asr/modal_live.py
-live/net/hosts.py live/real/bench.py live/real/lag.py live/real/probe.py
+live/modal_wake.py venus/download.py live/net/hosts.py live/real/bench.py live/real/lag.py live/real/probe.py
 kit/modal_app.py kit/modal_mk.py kit/modal_quant.py
 modal_run/build_only.py modal_run/probe.py
 ril/modal_merge.py ril/modal_quant27.py ril/modal_ril.py ril/modal_train.py ril/nettest/modal_net.py
@@ -81,6 +83,11 @@ def check_live(mod, mounts):
         assert model.ENV["VLLM_Q4_MONO"] == ("0" if small else "1") and model.TOKENS == 6
         assert get("--gpu-memory-utilization") == ("0.85" if small else "0.6")
         assert model.COMMIT == (ROOT / "live/VLLM_BASE").read_text().strip()
+    elif name == "venus":
+        assert gpu == os.getenv("GPU", ["B300", "B200"]) and sizes == [[1280, 736], [1920, 1088]]
+        assert model.M.endswith("Agent-Venus-35BA3B-NVFP4") and model.ENV["VLLM_Q4_MONO"] == "0" and "/vlive/live_v.py" in mounts
+        assert spec["method"] == "mtp" and model.CACHE.name == f"venus_kernel_cache_{model.GPU}.tar.gz"
+        check_venus_dir(model)
     elif name == "inkling":
         assert gpu == "B300:2" and get("--tensor-parallel-size") == "2"
         assert spec["method"] == "dspark" and spec["num_speculative_tokens"] == 7
@@ -102,6 +109,32 @@ def check_live(mod, mounts):
         assert spec["method"] == "dflash" and spec["num_speculative_tokens"] == 15
         assert "/glive/live_g.py" in mounts and "/patch/vllm" in mounts
     return f"{name} {gpu} {sizes}"
+
+
+def check_venus_dir(model):
+    """The serving directory takes weights and JSON from the checkpoint, tokenizer and processor files from the processor directory, and no Python."""
+    from unittest.mock import patch
+    with tempfile.TemporaryDirectory() as tmp:
+        ckpt, proc = Path(tmp, "ckpt"), Path(tmp, "proc")
+        names = {ckpt: ["model-00001.safetensors", "model.safetensors.index.json", "config.json", "generation_config.json", "tokenizer_config.json",
+                        "preprocessor_config.json", "tokenization_qwen4.py", "qwen4_detector.py", "modeling_x.py", "README.md", "SHA256SUMS"],
+                 proc: ["tokenizer_config.json", "preprocessor_config.json", "tokenizer.json", "config.json", "w.safetensors", "chat_template.jinja"]}
+        for d, fs in names.items():
+            d.mkdir()
+            for f in fs:
+                (d / f).write_text(json.dumps({"quantization_config": {"config_groups": {"group_0": {"targets": ["FusedMoE"]}},
+                                                                       "ignore": ["re:^(?!.*experts).*$", "lm_head"]}}) if f == "config.json" and d == ckpt else f"{d.name}/{f}")
+        with patch.object(model, "M", str(ckpt)):
+            out = Path(model.serving_dir(str(proc), str(Path(tmp, "out"))))
+        got = {f.name: f.resolve().parent.name for f in out.iterdir()}
+        assert got == {"model-00001.safetensors": "ckpt", "model.safetensors.index.json": "ckpt", "config.json": "out", "generation_config.json": "ckpt",
+                       "tokenizer_config.json": "proc", "preprocessor_config.json": "proc", "tokenizer.json": "proc", "chat_template.jinja": "proc"}, got
+        q = json.loads((out / "config.json").read_text())["quantization_config"]
+        assert q["config_groups"]["group_0"]["targets"] == ["Linear"] and q["ignore"] == ["re:^(?!.*experts).*$", "lm_head", "re:.*mtp.*"], q
+        import re
+        ignored = lambda name: any(re.match(rule[3:], name) for rule in q["ignore"] if rule.startswith("re:"))
+        assert not ignored("language_model.model.layers.3.mlp.experts") and ignored("language_model.model.layers.3.mlp.shared_expert.gate_proj")
+        assert ignored("mtp.layers.40.mlp.experts") and ignored("language_model.model.visual.blocks.2.attn.qkv")
 
 
 def check_coordinator(mod):
@@ -194,6 +227,51 @@ def check_coordinator(mod):
         assert sum(cmd[:2] == ["ut", "cp"] for cmd in commands) == 2
 
 
+def check_host(mod):
+    """The server without a launcher machine reports through the Dict, and stops itself when its events end."""
+    from unittest.mock import patch
+    run = mod["run_host"]
+    g = run.__globals__
+    box, calls = {}, []
+
+    def events(run_id, k, hours, idle, key):
+        calls.append((run_id, k, hours, idle, key))
+        yield {"relay": "h:9000", "gpu": "test"}
+        yield {"ready": 0, "log": ""}
+        yield {"session": [1], "log": ""}
+        yield {"stopped": True}
+
+    with patch.dict(os.environ, {"LIVE_OPTIONS": '{"sizes": [[1280, 736]]}'}), patch.dict(g, box=box, server_events=events):
+        run("w1", "k" * 24, 1.0, 5.0)
+    assert calls == [("w1", 0, 1.0, 5.0, "k" * 24)] and box["w1/0"] is True and box["w1/options"] == {"sizes": [[1280, 736]]}
+    assert box["w1/relay"] == "h:9000" and box["w1/ready"] and box["w1/stopped"] and "w1/error" not in box
+    assert mod["engine_args"] and "key" in mod["server_events"].__code__.co_varnames
+
+
+def check_wake(mod):
+    """What the wake endpoint tells a caller in each state of a run."""
+    import time as clock
+    from unittest.mock import patch
+    view = mod["view"]
+    now = clock.time()
+    box = {}
+    fake = type("Box", (), {"get": staticmethod(lambda name, default=None: box.get(name, default))})
+    run = {"id": "r", "key": "secret", "at": now}
+    with patch.dict(view.__globals__, box=fake):
+        assert view(None) == {"state": "stopped"}
+        assert view(run) == {"state": "starting", "run_id": "r"}
+        box["r/relay"], box["r/beat"] = "h:9000", now
+        assert view(run) == {"state": "loading", "run_id": "r", "relay": "h:9000", "key": "secret"}
+        box["r/ready"] = now
+        assert view(run)["state"] == "ready"
+        box["r/beat"] = now - 100                                  # a server that stopped reporting
+        assert view(run) == {"state": "stopped", "run_id": "r"}
+        box["r/beat"], box["r/error"] = now, "boom"
+        assert view(run) == {"state": "error", "run_id": "r", "error": "boom"}
+        del box["r/error"]
+        assert view({**run, "at": now - 5000, "key": "x"} | {"id": "none"}) == {"state": "stopped", "run_id": "none"}
+
+
 def check_dev(mod):
     """Build the dev worker and HTTP commands without a Sandbox or GPU."""
     from unittest.mock import patch
@@ -258,6 +336,8 @@ def check_one(script):
         print(f"OK {DEV} worker, TP2 and TP4")
         return
     assert isinstance(mod["app"], modal.App)
+    if script == WAKE:
+        check_wake(mod)
     info = check_live(mod, mounts) if script == LIVE else ""
     if script == LIVE:
         # The decoder is part of the image. Test its smoke check locally too.
@@ -271,6 +351,7 @@ def check_one(script):
         subprocess.run([sys.executable, "-I", "-c", check[2]], check=True)
     if script == LIVE and not os.getenv("LIVE_MODEL"):
         check_coordinator(mod)
+        check_host(mod)
     print(f"OK {script} {info} ({len(mounts)} mount paths)")
 
 

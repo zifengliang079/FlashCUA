@@ -7,9 +7,12 @@ Live has a small Swift panel on macOS and a command-line client for Linux. A Rus
 | `LIVE_MODEL` | Hardware for each candidate | Default warm-up frames | Action coordinates | Speculative decoding |
 | --- | --- | --- | --- | --- |
 | `qwen4` (default) | One B300 or B200 | 1280×736 and 1920×1088 | 0–1279, 0–735 | MTP, 5 draft tokens, 6-token verify kernel |
+| `venus` | One RTX PRO 6000 (or B300) | 1280×736 and 1920×1088 | 0–1279, 0–735 | MTP, 5 draft tokens, stock decode |
 | `inkling` | Two B300s | 1280×736 | Pixels of the first configured size | DSpark, 7 draft tokens |
 | `deepseek` | Four B300s by default, two with `DS_TP=2` | 1600×896 | Pixels of the first configured size | DSpark |
 | `glimmer` | One B300 | 1344×896 | 0–999 on each axis | DFlash, 15 draft tokens |
+
+`venus` is Agent-Venus-35BA3B (inclusionAI's computer-use finetune of Qwen4-35B-A3B) as IteraCompute's third-party NVFP4 build, on the same image, vLLM and RIL prompt as `qwen4`. Put the weights on the volume once with `modal run venus/download.py` (a CPU job that fetches only weights and JSON at a pinned revision and checks every file against the repo's `SHA256SUMS`), then `LIVE_MODEL=venus live/deploy.sh`. The first start compiles kernels and then saves them to the volume (`venus_kernel_cache_<GPU>.tar.gz`), so it is much slower than later ones. Deploying a profile replaces the one deployed before it, so `live/deploy.sh` (no `LIVE_MODEL`) returns to Qwen4.
 
 `SIZES` is a JSON list of `[width, height]` pairs, for example `SIZES='[[1280,736]]'`. It does not change the capture size on a client. Set the client's size separately, using multiples of 32. For Inkling and DeepSeek, keep its size equal to the first configured pair. For Qwen4, the historical system prompt names 1280×720 and the client maps to a 1280×736 frame. The mapping is retained for compatibility. Changing the prompt or coordinate system is a separate experiment.
 
@@ -79,6 +82,31 @@ live/serve.sh stop
 `push` reloads the session, wire, speech and prompt files for the next session. For a DeepSeek worker, it also reloads the DeepSeek session, DSML adapter and Mac policy. A supplied JSON object replaces the prior override object. A code-only push keeps the overrides. A new launch is needed for engine flags, models and kernels.
 
 The default run directory is `live/.run`. Set `LIVE_RUN` to an absolute path for a separate run ID, endpoint and logs. The key is shared from `live/.run/key`. The optional `MAC` setting names a machine registered with the external `ut` tool. It probes from that Mac and copies the endpoint to `~/live/endpoint.json`. Without `MAC`, probing runs on the launcher host.
+
+### Wake without a Modal token
+
+`live/serve.sh` needs a working Modal login on the launching machine. To start the server from a machine that has none (a Slack bot, a scheduled job), deploy it once and wake it over HTTPS.
+
+```bash
+live/deploy.sh        # one time, with a working `modal token new`: deploys rt-live and rt-live-wake, creates the secret rt-live-wake
+LIVE_WAKE_URL=https://<workspace>--rt-live-wake-api.modal.run LIVE_WAKE_TOKEN=<token deploy.sh printed> \
+  python live/wake.py wake --endpoint ~/live/endpoint.json     # waits until ready; also: status, stop
+```
+
+The caller holds only the wake token. It can start and stop the server and read its relay and key, and nothing else in the Modal account. Each wake uses a new key and returns the running server if there is one. The server stops after `--idle` minutes (default 5) without a client or after `--hours`. Sessions are not saved in this mode, because there is no launcher machine to receive them. Redeploy after changing the server code or settings: `live/deploy.sh` uses the settings of `live/qwen4.sh`.
+
+## Run tasks from Slack
+
+`live/slackd.py` listens to one private Slack channel (Socket Mode, so this Mac only connects out) and runs what an allowed person asks for.
+
+```
+python3 -m venv .slack_venv && .slack_venv/bin/pip install -r live/requirements-slack.txt
+.slack_venv/bin/python live/slackd.py
+```
+
+Settings come from the environment or the repository's `.env` (gitignored): `SLACK_APP_TOKEN` (xapp-), `SLACK_BOT_TOKEN` (xoxb-), `SLACK_CHANNEL_ID`, `SLACK_MEMBER_ID` (allowed people, comma separated), `LIVE_WAKE_URL`, `LIVE_WAKE_TOKEN`. Optional: `SLACK_MAX_SECONDS` (300), `SLACK_SIZE` (1280x736), `LIVE_IDLE` (5), `SLACK_TRIAGE=off`, `SLACK_TRIAGE_MODEL`, `SLACK_AUTO_APPROVE=low`.
+
+A message from an allowed person is judged by `claude -p` (no tools, no MCP, empty directory; `live/triage_prompt.txt`), which answers `{perform, task, risk, reason}`. The refined task is posted in a thread; react :white_check_mark: to run it or :x: to cancel. Then `wake.py` starts the server, `Live run` does the task here, and the result goes back to the thread. `stop` ends the task and the server; `status` says what is going on. One task runs at a time. The terminal that starts it needs Screen Recording and Accessibility.
 
 ## Clients
 
