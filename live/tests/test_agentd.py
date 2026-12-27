@@ -127,6 +127,7 @@ class Candidate(unittest.TestCase):
         step = {"instruction": "Find jobs for candidate:c_1 and candidate:c_2 and candidate:c_1", "candidate": ["c_2", {"id": "c_3"}]}
         self.assertEqual(agentd.candidate_refs(step), ["c_2", "c_3", "c_1"])
 
+    @mock.patch.object(agentd, "FULL_CONTEXT", True)                 # the whole profile, resume and letters in the prompt
     def test_several_candidates_are_all_fetched_and_all_given_to_the_model(self):
         a = self.agent(answers={
             "Jane Doe": {"found": "one", "candidate": {"id": "7", "name": "Jane Doe", "skills": ["go"]}, "resume": {"text": "Jane built APIs"}},
@@ -144,6 +145,7 @@ class Candidate(unittest.TestCase):
         self.assertIn("[Jane Doe]\nJane built APIs", text)
         self.assertIn("[Max Roe]\nMax ran ops", text)
 
+    @mock.patch.object(agentd, "FULL_CONTEXT", True)                 # the whole profile, resume and letters in the prompt
     def test_several_candidates_share_the_room_and_a_repeated_name_is_told_apart_by_id(self):
         big = {"id": "1", "name": "Ana", "notes": "x" * 790, "more": "y" * 790, "extra": "z" * 790, "tail": "w" * 790}
         a = self.agent(answers={"a": {"found": "one", "candidate": big, "resume": {"text": "r" * 5000}},
@@ -166,6 +168,7 @@ class Candidate(unittest.TestCase):
         self.assertNotIn("Jane Doe", early["text"])
         self.assertNotIn("context", step)
 
+    @mock.patch.object(agentd, "FULL_CONTEXT", True)                 # the whole profile, resume and letters in the prompt
     def test_files_are_downloaded_through_the_backend_and_the_search_conditions_reach_the_model(self):
         folder = Path(tempfile.mkdtemp())
         downloaded = []
@@ -200,6 +203,68 @@ class Candidate(unittest.TestCase):
         self.assertIn("Match:", text)                      # a task that looks for jobs is told how to report them, per candidate
         self.assertIn("Gap:", text)
         self.assertNotIn("Match:", agentd.build_instruction({**step, "instruction": "Fill in the form"}, guide=False, device=False))
+
+    def test_by_default_the_model_gets_a_cheat_sheet_and_not_the_profile_or_the_resume_text(self):
+        folder = Path(tempfile.mkdtemp())
+
+        class Api(FakeApi):
+            def download(self, path, limit, timeout=30):
+                return b"%PDF"
+
+        profile = {"id": "7", "name": "Jane Doe", "email": "jane@x.com",
+                   "contact": {"fullName": "Jane Doe", "phone": "555 0100", "phoneCountryCode": "+1", "location": "Austin, TX", "links": {"linkedin": "linkedin.com/in/jane"}},
+                   "experience": [{"title": "Backend Engineer", "company": "Acme", "current": True}, {"title": "Intern", "company": "Old"}],
+                   "education": [{"degree": "BSc", "school": "UT"}], "skills": ["Go", "SQL"], "notes": "x" * 3000}
+        answer = {"found": "one", "candidate": profile, "markdown": "# Jane\n" + "work history " * 500,
+                  "resume": {"text": "RESUME BODY " * 400, "filename": "j.pdf", "url": "/agent/files/a.b"},
+                  "coverLetter": {"text": "LETTER BODY", "filename": "l.pdf", "url": "/agent/files/c.d", "for": "Dev at Acme"},
+                  "search": {"yearsOfExperience": 6, "needsSponsorship": "no", "roles": ["Backend Engineer"], "willingToRelocate": "no"}}
+        a = agentd.Agent(Api(answer=answer), Path("live"), "1280x736")
+        with mock.patch.object(agentd, "CANDIDATE_DIR", folder):
+            step, _ = a.with_candidate({"id": "s1", "instruction": "Fill the form at https://jobs.ashbyhq.com/x", "candidate": "7"})
+        self.assertEqual(step["context"]["phone"], "+1 555 0100")
+        self.assertEqual(step["context"]["current job"], "Backend Engineer at Acme")
+        self.assertEqual(step["context"]["education"], "BSc, UT")
+        self.assertEqual(step["context"]["needs visa sponsorship"], "no")
+        self.assertEqual(step["resume"], "")
+        self.assertEqual(step["coverLetters"], "")
+        text = agentd.build_instruction(step, guide=False, device=False)
+        self.assertNotIn("RESUME BODY", text)
+        self.assertNotIn("work history", text)
+        self.assertNotIn("Search conditions", text)         # not a job search
+        self.assertLess(len(text), 1700)
+        self.assertTrue(Path(step["resumeFile"]).is_file())  # the file for the upload button is still downloaded and offered
+        self.assertIn("resume " + step["resumeFile"], text)
+
+    def test_one_candidate_can_ask_for_more_several_and_full_mode_cannot(self):
+        answer = {"found": "one", "candidate": {"id": "7", "name": "Jane"}, "markdown": MARKDOWN, "resume": {"text": "Resume body", "filename": "j.pdf"}}
+        a = agentd.Agent(FakeApi(answer=answer), Path("live"), "1280x736")
+        step, _ = a.with_candidate({"id": "s1", "instruction": "x", "candidate": "7"})
+        assert a.more is not None
+        self.assertIn("experience 2", step["moreIndex"])
+        self.assertNotIn("Resume body", json.dumps(step))          # the text stays out of the step, which is also what the panel's last-step file is made from
+        self.assertNotIn("built APIs", json.dumps(step))
+        with mock.patch.object(agentd, "FULL_CONTEXT", True):
+            step, _ = a.with_candidate({"id": "s1", "instruction": "x", "candidate": "7"})
+            self.assertIsNone(a.more)
+            self.assertEqual(step["moreIndex"], "")
+        two = agentd.Agent(FakeApi(answers={"a": answer, "b": {**answer, "candidate": {"id": "8", "name": "Max"}}}), Path("live"), "1280x736")
+        step, _ = two.with_candidate({"id": "s1", "instruction": "x", "candidate": ["a", "b"]})
+        self.assertIsNone(two.more)                                # several candidates: the cheat sheets only
+
+    def test_cheat_sheet_leaves_out_what_is_not_on_file_and_stays_short(self):
+        self.assertEqual(agentd.cheat_sheet({"name": "Ana"}), {"name": "Ana"})
+        self.assertEqual(agentd.cheat_sheet({}), {})
+        big = agentd.cheat_sheet({"name": "A" * 900, "skills": ["x" * 900] * 15, "contact": {"location": "L" * 900}}, {"roles": ["r" * 900]})
+        self.assertLessEqual(len(json.dumps(big)), agentd.CHEAT_CHARS)
+        self.assertTrue(all(len(v) <= agentd.CHEAT_LINE for v in big.values()))
+
+    def test_a_form_on_a_job_board_is_not_a_job_search(self):
+        for text in ("Navigate to https://jobs.ashbyhq.com/candidhealth/23e8 and then fill the form of this application but do not submit",
+                     "Open jobs.lever.co/acme/123 and apply", "Fill in the job application form"):
+            self.assertFalse(agentd.looks_for_jobs(text), text)
+        for text in ("Find 5 jobs for them", "do a job search", "Search LinkedIn for software engineer roles", "look for openings in Berlin"):
+            self.assertTrue(agentd.looks_for_jobs(text), text)
 
     def test_a_single_candidate_with_a_resume_file_is_still_offered_it(self):
         folder = Path(tempfile.mkdtemp())
@@ -255,6 +320,7 @@ class Candidate(unittest.TestCase):
         self.assertIsNone(a.with_candidate({**self.step, "context": {"name": "Ana"}})[1])
         self.assertEqual(a.api.calls, [])
 
+    @mock.patch.object(agentd, "FULL_CONTEXT", True)                 # the whole profile, resume and letters in the prompt
     def test_found_adds_facts_and_resume(self):
         a = self.agent(answer={"found": "one", "candidate": {"name": "Ana Souza", "skills": ["go", "sql"], "phone": ""}, "resume": {"text": "10 years of backend"}})
         step, early = a.with_candidate(self.step)
@@ -290,6 +356,148 @@ class Candidate(unittest.TestCase):
     def test_resume_is_only_fetched_over_https(self):
         self.assertIsNone(agentd.save_resume("file:///etc/passwd", Path(tempfile.mkdtemp()), "resume.pdf"))
         self.assertIsNone(agentd.save_resume("http://example.com/r.pdf", Path(tempfile.mkdtemp()), "resume.pdf"))
+
+
+MARKDOWN = """# Jane Doe
+Location: Austin, TX
+
+## Skills
+Go, SQL
+
+## Experience
+### Backend Engineer - Acme
+Austin - 2019-01 - Present
+- built APIs
+
+### Intern - Old Co
+2017 - 2018
+- fixed bugs
+
+## Education
+BSc UT
+"""
+
+
+class MoreText(unittest.TestCase):
+    def test_a_short_text_stays_whole_and_a_long_one_is_cut_at_paragraph_ends(self):
+        self.assertEqual(agentd.split_text(""), [])
+        self.assertEqual(agentd.split_text("a" * 2400), ["a" * 2400])           # a record up to the hard limit stays whole
+        paras = ["p%d " % i + "x" * 700 for i in range(6)]
+        parts = agentd.split_text("\n\n".join(paras))
+        self.assertGreater(len(parts), 1)
+        self.assertEqual("\n\n".join(parts), "\n\n".join(paras))                # nothing lost, nothing cut inside a paragraph
+        self.assertTrue(all(len(p) <= agentd.CHUNK_HARD for p in parts))
+        lines = agentd.split_text("\n".join("line %d " % i + "y" * 90 for i in range(60)))   # one paragraph over the hard limit: cut at line breaks
+        self.assertTrue(all(len(p) <= agentd.CHUNK_HARD for p in lines))
+        self.assertGreater(len(lines), 1)
+
+    def test_sections_are_the_headings_each_role_and_the_resume(self):
+        sections, hints = agentd.sections_of(MARKDOWN, "Resume body")
+        self.assertEqual(list(sections), ["skills", "experience 1", "experience 2", "education", "resume text"])
+        self.assertIn("built APIs", sections["experience 1"])
+        self.assertNotIn("built APIs", sections["experience 2"])
+        self.assertEqual(hints["experience 1"], "Backend Engineer - Acme")
+        self.assertEqual(agentd.sections_of("", "")[0], {})
+
+    def test_the_index_names_what_can_be_asked_for_and_the_parts(self):
+        more = agentd.More({"education": "BSc", "resume text": "\n\n".join("z" * 1200 for _ in range(4))}, {"education": "UT"})
+        self.assertEqual(more.index(), "More on request: education (UT), resume text (4 parts).")
+        self.assertEqual(agentd.More({}).index(), "")
+
+    def test_a_request_gets_one_part_with_a_marker_and_uses_the_budget(self):
+        long = "\n\n".join("z" * 1200 for _ in range(4))
+        more = agentd.More({"education": "BSc UT", "resume text": long})
+        self.assertEqual(more.ask("education"), "")
+        self.assertIn("[end of education]", more.got[0])
+        self.assertEqual(more.ask('"resume text"'), "")
+        self.assertIn('[part 1 of 4 - more: ask "resume text, part 2"]', more.got[1])
+        self.assertEqual(more.ask("Resume text, part 2"), "")
+        self.assertIn("resume text, part 2:", more.got[2])
+        self.assertEqual(more.left, 0)
+        self.assertEqual(more.ask("education"), agentd.NO_MORE)                  # the budget is used up
+        self.assertEqual(len(more.got), 3)
+        self.assertIn(agentd.NO_MORE, more.fields()["moreGot"])
+        self.assertEqual(more.fields()["moreIndex"], "")                          # nothing left to ask for: no index
+
+    def test_an_unknown_name_a_missing_part_and_everything_get_no_text_but_use_a_request(self):
+        more = agentd.More({"education": "BSc"})
+        self.assertIn("More on request: education", more.ask("everything"))
+        self.assertIn("no part 2 of education", more.ask("education, part 2"))
+        self.assertEqual(more.left, 1)
+        self.assertEqual(more.got, [])
+
+    def test_the_character_budget_stops_a_request_that_would_go_over_it(self):
+        more = agentd.More({"a": "x" * 2000, "b": "y" * 2000, "c": "z" * 2000}, chars=4000)
+        self.assertEqual((more.ask("a"), more.ask("b")), ("", ""))
+        self.assertEqual(more.ask("c"), agentd.NO_MORE)
+        self.assertEqual(len(more.got), 2)
+
+    def test_only_done_with_need_is_a_request(self):
+        self.assertEqual(agentd.need_of({"status": "done", "text": 'need: experience 2'}), "experience 2")
+        self.assertEqual(agentd.need_of({"status": "done", "text": " Need:education, part 2"}), "education, part 2")
+        self.assertIsNone(agentd.need_of({"status": "done", "text": "I filled the form"}))
+        self.assertIsNone(agentd.need_of({"status": "failed", "text": "need: experience 1"}))
+
+    def test_the_prompt_tells_the_model_how_to_ask_and_what_it_got(self):
+        more = agentd.More(agentd.sections_of(MARKDOWN)[0])
+        first = agentd.build_instruction({"instruction": "Fill the form", "moreIndex": more.index()}, guide=False, device=False)
+        self.assertIn("More on request: skills, experience 1", first)
+        self.assertIn('done!"need: skills"', first)
+        self.assertNotIn("3 requests", first)                                      # no number up front
+        more.ask("education")
+        again = agentd.build_instruction({"instruction": "Fill the form", **more.fields()}, guide=False, device=False)
+        self.assertIn("BSc UT", again)
+        self.assertIn("[end of education]", again)
+        self.assertIn("2 requests left.", again)
+        self.assertIn("carry on", again)
+
+
+class AskForMore(unittest.TestCase):
+    """run_step: a done!"need: ..." starts another Live run with that text added; anything else ends the step."""
+    def agent(self, results, more):
+        a = agentd.Agent(FakeApi(), Path("live"), "1280x736")
+        a.more = more
+        prompts, finished = [], []
+        step = {"id": "s1", "kind": "task", "instruction": "Fill the form", "maxSeconds": 300, "key": "k", "relay": "r", "moreIndex": more.index() if more else ""}
+        a.with_candidate = lambda st: (st, None)                  # type: ignore[method-assign]
+
+        def run_live(st):
+            prompts.append(agentd.build_instruction(st, guide=False, device=False))
+            return results.pop(0), lambda t: t
+        a.run_live = run_live                                     # type: ignore[method-assign]
+        a.finish = lambda st, res, scrub=None: finished.append((st, res))     # type: ignore[method-assign]
+        a.post = lambda *args, **kw: None                         # type: ignore[method-assign]
+        return a, step, prompts, finished
+
+    def test_a_request_starts_another_run_with_the_text_and_the_final_result_is_reported(self):
+        more = agentd.More(agentd.sections_of(MARKDOWN)[0])
+        a, step, prompts, finished = self.agent([{"status": "done", "text": "need: education"}, {"status": "done", "text": "Filled in."}], more)
+        a.run_step(step)
+        self.assertEqual(len(prompts), 2)
+        self.assertNotIn("BSc UT", prompts[0])
+        self.assertIn("BSc UT", prompts[1])
+        self.assertEqual(len(finished), 1)                       # the request is never reported as a result
+        self.assertEqual(finished[0][1]["text"], "Filled in.")
+
+    def test_more_requests_than_the_budget_end_with_no_more_and_the_run_goes_on_without_them(self):
+        more = agentd.More({"education": "BSc UT"}, requests=1)
+        a, step, prompts, finished = self.agent([{"status": "done", "text": "need: education"}, {"status": "done", "text": "need: education"}, {"status": "done", "text": "Done without."}], more)
+        a.run_step(step)
+        self.assertIn(agentd.NO_MORE, prompts[2])
+        self.assertNotIn("More on request", prompts[2])
+        self.assertEqual(finished[0][1]["text"], "Done without.")
+
+    def test_a_step_without_candidate_text_never_loops(self):
+        a, step, prompts, finished = self.agent([{"status": "done", "text": "need: education"}], None)
+        a.run_step(step)
+        self.assertEqual(len(prompts), 1)
+        self.assertEqual(finished[0][1]["text"], "need: education")
+
+    def test_not_enough_time_left_fails_the_step(self):
+        more = agentd.More({"education": "BSc"})
+        a, step, prompts, finished = self.agent([{"status": "done", "text": "need: education"}], more)
+        a.run_step({**step, "maxSeconds": 10})
+        self.assertEqual(finished[0][1]["status"], "failed")
 
 
 class LastTurns(unittest.TestCase):

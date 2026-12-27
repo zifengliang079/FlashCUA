@@ -14,6 +14,7 @@ LIVE_BROWSER (the browser opened fresh when the model starts, default Google Chr
 LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply),
 LIVE_HUMAN_GUIDE=0 (do not add the "when to ask a person" words to the instruction of a step).
 LIVE_DEVICE_NOTE=0 (do not tell the model it is on a Mac: cmd, not ctrl, and that the browser is open).
+LIVE_CANDIDATE_FULL=1 (give the model the candidate's whole profile, resume text and cover letters; by default it gets a short cheat sheet and the resume file to upload).
 
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
@@ -58,6 +59,7 @@ HISTORY_LIMIT = 1500                                   # characters of the previ
 CANDIDATE_DIR = Path.home() / "live" / "candidate"     # a candidate's resume file, for the length of one step
 CANDIDATE = re.compile(r"\bcandidate[:=]\s*([\w.@-]+)", re.I)   # an explicit reference in the Slack text: candidate:c_123
 FACTS_CHARS, RESUME_CHARS, FILE_BYTES = 4000, 6000, 10_000_000
+FULL_CONTEXT = os.environ.get("LIVE_CANDIDATE_FULL") == "1"            # give the model the whole profile, resume and cover letters (default: a short cheat sheet)
 TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS)\s*:\s*", re.I)
 REASONS = [("captcha", ("captcha", "not a robot", "robot")), ("login", ("log in", "login", "sign in", "password", "2fa", "two-factor", "verification code")),
            ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus"))]
@@ -317,6 +319,147 @@ def candidate_facts(profile, limit=FACTS_CHARS):
     return facts
 
 
+CHEAT_LINE, CHEAT_CHARS = 200, 1400                       # one fact, and the whole cheat sheet: what a form usually asks for, not the profile
+
+
+def cheat_sheet(profile, brief=None, limit=CHEAT_CHARS):
+    """The few facts a form usually asks for, as short key: value pairs (None for a fact that is not on file: never guessed). The profile text, the resume
+    text and the cover letters stay on this Mac; the model gets only this, plus the resume file to upload."""
+    brief = brief if isinstance(brief, dict) else {}
+    contact = profile.get("contact") if isinstance(profile.get("contact"), dict) else {}
+    links = contact.get("links")
+    links = links if isinstance(links, dict) else {}
+    jobs = [e for e in profile.get("experience") or [] if isinstance(e, dict)]
+    job = next((e for e in jobs if e.get("current")), jobs[0] if jobs else {})
+    schools = [e for e in profile.get("education") or [] if isinstance(e, dict)]
+    skills = brief.get("skills") or [x for x in profile.get("skills") or [] if isinstance(x, str)][:15]
+    facts = {
+        "name": profile.get("name") or contact.get("fullName"),
+        "email": profile.get("email") or contact.get("email"),
+        "phone": " ".join(str(contact[k]) for k in ("phoneCountryCode", "phone") if contact.get(k)),
+        "location": contact.get("location") or brief.get("homeLocation"),
+        "linkedin": links.get("linkedin"), "github": links.get("github"),
+        "current job": " at ".join(str(job[k]) for k in ("title", "company") if job.get(k)),
+        "years of experience": brief.get("yearsOfExperience"),
+        "skills": ", ".join(map(str, skills)),
+        "education": ", ".join(str(schools[0][k]) for k in ("degree", "field", "school", "institution") if schools and schools[0].get(k)),
+        "looking for": ", ".join(map(str, brief.get("roles") or [])),
+        "work arrangement": brief.get("workArrangement"), "willing to relocate": brief.get("willingToRelocate"),
+        "needs visa sponsorship": brief.get("needsSponsorship"), "work authorized": brief.get("workAuthorized"),
+        "desired salary from": brief.get("desiredSalaryMin"),
+    }
+    out = {}
+    for key, value in facts.items():
+        text = str(value).strip() if value not in (None, "", [], {}) else ""
+        if text:
+            out[key] = text[:CHEAT_LINE]
+    while len(json.dumps(out, ensure_ascii=False)) > limit and out:
+        out.popitem()                                      # the last (least asked for) facts go first
+    return out
+
+
+CHUNK_CHARS, CHUNK_HARD = 1500, 2500                      # a part of the candidate's text: about this long, a record may run to the hard limit, never more
+MORE_REQUESTS, MORE_CHARS = 3, 4000                       # what the model may ask for in one step, in all
+NO_MORE = "No more requests: leave a field out and say so at the end."
+
+
+def split_text(text, soft=CHUNK_CHARS, hard=CHUNK_HARD):
+    """Parts of a text, cut at paragraph ends. A text up to hard long stays whole; a longer one is cut into parts of about soft, and a paragraph that alone is over hard is cut at the last line break before it."""
+    text = text.strip()
+    if len(text) <= hard:
+        return [text] if text else []
+    pieces = []
+    for para in text.split("\n\n"):
+        while len(para) > hard:
+            cut = para.rfind("\n", 0, hard)
+            cut = cut if cut > 0 else hard
+            pieces.append(para[:cut])
+            para = para[cut:].lstrip("\n")
+        if para.strip():
+            pieces.append(para)
+    parts, current = [], ""
+    for piece in pieces:
+        if current and len(current) + len(piece) + 2 > soft:
+            parts.append(current)
+            current = piece
+        else:
+            current = f"{current}\n\n{piece}" if current else piece
+    return parts + ([current] if current else [])
+
+
+def sections_of(markdown, resume_text=""):
+    """{name: text} the model may ask for, and {name: hint}: the profile Markdown by its ## headings (each role of Experience on its own, as experience 1, 2, ...), then the resume text."""
+    sections, hints, name, buf = {}, {}, None, []
+
+    def close():
+        if name and any(l.strip() for l in buf):
+            body = "\n".join(buf).strip()
+            if name == "experience":
+                roles = [r for r in re.split(r"(?m)^(?=### )", body) if r.strip()]
+                for i, role in enumerate(roles, 1):
+                    sections[f"experience {i}"] = role.strip()
+                    hints[f"experience {i}"] = re.sub(r"^#+\s*", "", role.strip().splitlines()[0])[:60]
+            else:
+                sections[name] = body
+    for line in str(markdown or "").splitlines():
+        m = re.match(r"##\s+(.+)", line)
+        if m:
+            close()
+            name, buf = re.sub(r"\s+", " ", m.group(1).strip().lower()), []
+        elif name:
+            buf.append(line)
+    close()
+    if str(resume_text or "").strip():
+        sections["resume text"] = str(resume_text).strip()
+    return sections, hints
+
+
+class More:
+    """What the model may ask for after the cheat sheet, one part at a time, within a budget. The text stays here; the model gets the index and what it asks for."""
+
+    def __init__(self, sections, hints=None, requests=MORE_REQUESTS, chars=MORE_CHARS):
+        self.parts = {name: split_text(text) for name, text in sections.items() if text.strip()}
+        self.hints, self.left, self.chars, self.got = hints or {}, requests, chars, []
+
+    def index(self):
+        if not self.parts:
+            return ""
+        items = [name + (f" ({self.hints[name]})" if name in self.hints else "") + (f" ({len(p)} parts)" if len(p) > 1 else "") for name, p in self.parts.items()]
+        return "More on request: " + ", ".join(items) + "."
+
+    def ask(self, request):
+        """The text for one request (a name, or 'name, part 2') or why there is none; every request, a good one or not, uses one of the requests."""
+        if self.left <= 0:
+            return NO_MORE
+        self.left -= 1
+        m = re.match(r"(.*?)(?:[,;]?\s*part\s*(\d+))?\s*$", request.strip().strip("\"'.").lower(), re.S)
+        name, part = re.sub(r"\s+", " ", (m.group(1) if m else request).strip(" ,;")), int(m.group(2) or 1) if m else 1
+        parts = self.parts.get(name)
+        if not parts:
+            return f"There is no '{name[:40]}'. Ask for one item. {self.index()}"
+        if part > len(parts):
+            return f"There is no part {part} of {name}; it has {len(parts)}."
+        text = parts[part - 1]
+        if len(text) > self.chars:
+            self.left = 0
+            return NO_MORE
+        self.chars -= len(text)
+        marker = f'[part {part} of {len(parts)} - more: ask "{name}, part {part + 1}"]' if part < len(parts) else f"[end of {name}]"
+        self.got.append(f"{name}{f', part {part}' if len(parts) > 1 else ''}:\n{text}\n{marker}")
+        return ""
+
+    def fields(self, note=""):
+        """What goes into the next prompt: the text asked for so far, what is left, and the index while there is anything left to ask."""
+        left = f"{self.left} request{'s' if self.left != 1 else ''} left." if self.left > 0 else NO_MORE
+        return {"moreIndex": self.index() if self.left > 0 else "", "moreGot": "\n\n".join(([note] if note else []) + self.got + [left])}
+
+
+def need_of(result):
+    """What the model asked for, when it finished with done!"need: experience 2" (a request for more text, not a result); else None."""
+    m = re.match(r"\s*need\s*:\s*(.+)", str(result.get("text") or ""), re.I | re.S) if result.get("status") == "done" else None
+    return m.group(1).strip() if m else None
+
+
 def save_file(url, folder, filename, backend=None):
     """A candidate's file (resume, cover letter) where a file dialog can pick it. url is a path under the backend (/agent/files/...: fetched with the
     agent's key) or an https:// link (a file:// link must never be read); None when it cannot be fetched or is too big."""
@@ -347,7 +490,14 @@ def save_file(url, folder, filename, backend=None):
 save_resume = save_file
 
 
-JOB_SEARCH = re.compile(r"\b(jobs?|roles?|positions?|openings?|vacanc\w+|hiring|work for)\b", re.I)    # a task that looks for jobs gets the report format below
+JOB_SEARCH = re.compile(r"\bjob[- ]search\b|\b(find|search|look|list|discover)\b[^.]{0,80}\b(jobs?|roles?|positions?|openings?|vacanc\w+)\b", re.I)    # a task that looks for jobs gets the report format below
+URL = re.compile(r"\S+://\S+|\b[\w-]+(\.[\w-]+)+/\S*")                         # a job board's address ("jobs.ashbyhq.com") is not a request to search
+
+
+def looks_for_jobs(instruction):
+    return bool(JOB_SEARCH.search(URL.sub(" ", str(instruction))))
+
+
 REPORT = ("Report it like this: say done! with, for each candidate, their name on a line, then the conditions you searched by, then one line per job you found: "
           "title, company, location, the link, then 'Match:' (how it meets their conditions: role, level, skills, years, place) and 'Gap:' (what it does not meet, or none). "
           "Separate the lines with \\n. A candidate with no jobs found gets a line saying so and which conditions you tried. Never invent a job: report only what you saw on a page.")
@@ -383,14 +533,20 @@ def build_instruction(step, guide=True, device=True, browser=None):
         parts.append(DEVICE + (f" {browser} is already open in a fresh window." if browser else ""))
     names = step.get("candidates") or []
     if len(names) > 1:
-        parts.append(f"The facts and resumes below are of {len(names)} candidates, each labelled with a name: {', '.join(names)}. "
-                     "Do the task for each of them, and use only a candidate's own facts and resume for that candidate.")
+        parts.append(f"The facts{' and resumes' if step.get('resume') else ''} below are of {len(names)} candidates, each labelled with a name: {', '.join(names)}. "
+                     "Do the task for each of them, and use only a candidate's own facts for that candidate.")
     if step.get("context"):
         facts = step["context"]
         parts.append("Facts you may use (use nothing else to fill anything in): " + (", ".join(f"{k}: {v}" for k, v in facts.items()) if isinstance(facts, dict) else str(facts)))
     if step.get("resume"):
         parts.append(("The candidates' resumes" if len(names) > 1 else "The candidate's resume") + ", for anything the facts do not cover: "
                      + str(step["resume"])[:RESUME_CHARS + 200 * len(names)])
+    if step.get("moreIndex"):
+        example = step["moreIndex"].split(": ", 1)[-1].split(",")[0].split(" (")[0]
+        parts.append(step["moreIndex"] + " If a field asks for something the facts do not have, do not guess and do not stop: finish with done!\"need: " + example + "\" "
+                     "(one item from that list) and you will get that text and carry on from what is on screen. If the answer is \"no more\", leave the field out and say so at the end.")
+    if step.get("moreGot"):
+        parts.append("Text you asked for: " + step["moreGot"] + " The page is already open and may be half filled in: look at the screen and carry on, do not redo what is done.")
     if step.get("coverLetters"):
         parts.append("Cover letters already written (each for one application; reuse one only where it fits the job): " + str(step["coverLetters"]))
     files = step.get("files") or []
@@ -402,9 +558,9 @@ def build_instruction(step, guide=True, device=True, browser=None):
         parts.append("Files on this Mac. To upload one, in the file dialog press Cmd+Shift+G, type its path and press Return. " + "; ".join(lines) + ".")
     elif step.get("resumeFile"):
         parts.append(f"The resume file is at {step['resumeFile']}. To upload it, in the file dialog press Cmd+Shift+G, type this path and press Return.")
-    for label, brief in (step.get("searches") or {}).items():
-        parts.append(search_text(label, brief))
-    if step.get("searches") and JOB_SEARCH.search(step["instruction"]):
+    if step.get("searches") and looks_for_jobs(step["instruction"]):
+        for label, brief in step["searches"].items():
+            parts.append(search_text(label, brief))
         parts.append("Search for jobs by each candidate's conditions, and keep to them. " + REPORT)
     if step.get("sources"):
         parts.append("Sources you may use: " + ", ".join(map(str, step["sources"])) + ".")
@@ -489,6 +645,7 @@ class AppRun:
 
 
 class Agent:
+    more = None                                            # the candidate's text the model may still ask for (More), for the step that is running
     def __init__(self, backend, live_bin, size, sync=True, launch="app", browser=None):
         self.api, self.live_bin, self.size, self.sync, self.launch = backend, live_bin, size, sync, launch
         self.browser = browser                                 # None: leave the desk alone around a session
@@ -559,14 +716,17 @@ class Agent:
             label = str(profile.get("name") or ref)
             if label in context or label in searches:      # two people with one name: the id tells them apart
                 label = f"{label} ({profile.get('id') or ref})"
-            if answer.get("markdown"):                     # the profile as the Markdown the dashboard exports (contact details taken out), beside who they are
-                facts = {k: str(profile[k]) for k in ("name", "email") if profile.get(k)}
-                facts["profile"] = str(answer["markdown"])[:facts_limit]
-            else:
-                facts = candidate_facts(profile, facts_limit)
+            if FULL_CONTEXT:                               # everything in the prompt (LIVE_CANDIDATE_FULL=1): the profile as the dashboard's Markdown, the resume and the letters as text
+                if answer.get("markdown"):
+                    facts = {k: str(profile[k]) for k in ("name", "email") if profile.get(k)}
+                    facts["profile"] = str(answer["markdown"])[:facts_limit]
+                else:
+                    facts = candidate_facts(profile, facts_limit)
+                text, letter_text = str(resume.get("text") or "")[:resume_limit], str(letter.get("text") or "")[:resume_limit // 2]
+            else:                                          # only the cheat sheet: a small model does worse the more it has to read before the first action
+                facts, text, letter_text = cheat_sheet(profile, answer.get("search"), max(CHEAT_CHARS // n, 500)), "", ""
             if answer.get("search"):
                 searches[label] = answer["search"]
-            text, letter_text = str(resume.get("text") or "")[:resume_limit], str(letter.get("text") or "")[:resume_limit // 2]
             if n == 1:
                 context = facts
             else:
@@ -590,16 +750,24 @@ class Agent:
             if n == 1 and mine.get("resume"):
                 file = mine["resume"]
         names = [] if n == 1 else list(context)
+        self.more = None
+        if n == 1 and not FULL_CONTEXT:                    # one candidate: the rest of their text can be asked for, a part at a time
+            sections, hints = sections_of(found[0][2].get("markdown"), (found[0][2].get("resume") or {}).get("text") or "")
+            more = More(sections, hints)
+            if more.parts:
+                self.more = more
+        shown = len(json.dumps(context, ensure_ascii=False)) + sum(map(len, resumes)) + sum(map(len, letters))
         print(f"step {step['id']}: {n} candidate{'s' if n > 1 else ''} found: {sum(len(profile) for _, profile, _ in found)} profile fields, "
-              f"{len(searches)} search brief{'s' if len(searches) != 1 else ''}, {sum(len(r) for r in resumes)} characters of resume, {len(letters)} cover letter text{'s' if len(letters) != 1 else ''}, "
+              f"{shown} characters given to the model ({'everything' if FULL_CONTEXT else 'cheat sheet only'}), "
               f"{downloads} file{'s' if downloads != 1 else ''} saved", flush=True)
         key = ",".join(sorted(str(profile.get("id") or ref) for ref, profile, _ in found))
         return {**step, "context": context, "resume": "\n\n".join(resumes), "resumeFile": file or "", "coverLetters": "\n\n".join(letters), "searches": searches,
-                "files": files, "candidates": names, "candidateKey": key}, None
+                "files": files, "candidates": names, "candidateKey": key, "moreIndex": self.more.index() if self.more else ""}, None
 
     def finish(self, step, result, scrub=lambda t: t):
         """Report a finished step to the backend (and keep the panel's last-step file in step with it)."""
         self.dirty = result["status"] in ("needs_human", "failed")
+        self.more = None
         result = {k: ([scrub(i) for i in v] if isinstance(v, list) else scrub(v)[:REPORT_CHARS] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
         note_last_step(step, result)
         shutil.rmtree(CANDIDATE_DIR / re.sub(r"\W", "_", str(step["id"])), ignore_errors=True)       # the resume file does not outlive its step
@@ -623,6 +791,25 @@ class Agent:
             self.clear(True)
         if key is not None:                                    # a follow-up that names nobody carries on with the same screen and the same person
             self.person = key
+        deadline = time.time() + step["maxSeconds"]
+        while True:
+            result, scrub = self.run_live(step)
+            more = self.more
+            ask = need_of(result) if more else None
+            if not ask or more is None:
+                break
+            remaining = int(deadline - time.time())
+            if remaining < 30:
+                result = {"status": "failed", "text": "The time ran out while the model was asking for more of the candidate's text."}
+                break
+            reply = more.ask(ask)
+            print(f"step {step['id']}: the model asked for more ({ask[:40]!r}): {'refused: ' + reply[:60] if reply else 'sent'}; {more.left} request(s) left", flush=True)
+            self.post(f"/agent/steps/{step['id']}/events", {"text": f"asked for more of the candidate's text: {ask[:40]}"})
+            step = {**step, "maxSeconds": remaining, **more.fields(reply)}
+        self.finish(step, result, scrub)
+
+    def run_live(self, step):
+        """One Live run of the step: -> (what is reported for it, the function that hides the secrets)."""
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
@@ -693,7 +880,7 @@ class Agent:
             self.proc = None
             if isinstance(proc, AppRun):
                 proc.cleanup()
-        self.finish(step, result, scrub)
+        return result, scrub
 
     def track_session(self, result):
         """A session is the life of the model server, not of a step or run: starting it is the heavy part, so steps that follow each other
