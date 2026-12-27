@@ -69,7 +69,6 @@ __pycache__/
 !/live/VLLM_BASE
 !/live/mac/
 /live/mac/.build/
-/live/mac/Live.app/
 !/live/net/
 /live/net/target/
 !/live/real/

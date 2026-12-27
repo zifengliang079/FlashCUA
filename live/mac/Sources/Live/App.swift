@@ -14,6 +14,7 @@ import SwiftUI
     @Published var typed = ""
     @Published var mic = true
     @Published var problem = ""
+    @Published var hover = false                              // the pointer is on the pill (kept here: the toolchain of a Mac with only the Command Line Tools cannot expand @State)
     @Published var lostWhy = ""                               // why there is no connection (shown while the model is not available)
     @Published var level = 0.0                                // how loud the microphone is, 0...1
     @Published var result = "" { didSet { if !result.isEmpty { words = "" }; keepResult() } }   // what it did or found, once it is done: under the pill until the next request, or 20 s
@@ -321,11 +322,21 @@ struct Pill: View {
     @ObservedObject var m: Model
     var preview = false                                       // (pictures of it: as if the pointer were on it, and the field in use)
     @FocusState private var focused: Bool
-    @State private var hover = false
     private var editing: Bool { focused || (preview && !m.typed.isEmpty) }
     private var wide: Bool { editing || !m.typed.isEmpty }
     private var working: Bool { m.state == .working }
     private let shape = RoundedRectangle(cornerRadius: 20, style: .continuous)
+    private var closeButton: some View {                      // (its own property: in one expression the compiler gives up type-checking it)
+        Button { m.close() } label: {
+            Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.8)).frame(width: 22, height: 22).contentShape(Circle())
+        }
+        .buttonStyle(.plain)
+        .background(Circle().fill(.black.opacity(0.42)))
+        .glassEffect(.regular.tint(.black.opacity(0.5)), in: Circle())
+        .offset(x: -7, y: -7)
+        .help(m.state == .off ? "Quit Live" : "Pause: nothing leaves this Mac")
+        .transition(.opacity)
+    }
     private var prompt: String {
         switch m.availability { case .connecting?: return "Connecting to the model..."; case .unavailable?: return "Model not available"; default: return "Control computer" }
     }
@@ -357,13 +368,9 @@ struct Pill: View {
                 .background(shape.fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: shape)
                 .overlay(shape.strokeBorder(Color(red: 0.15, green: 0.45, blue: 0.86), lineWidth: 2).opacity(editing ? 1 : 0))
                 .overlay(alignment: .topLeading) {
-                    if hover || preview {
-                        Button { m.close() } label: { Image(systemName: "xmark").font(.system(size: 9, weight: .semibold)).foregroundStyle(.white.opacity(0.8)).frame(width: 22, height: 22).contentShape(Circle()) }
-                            .buttonStyle(.plain).background(Circle().fill(.black.opacity(0.42))).glassEffect(.regular.tint(.black.opacity(0.5)), in: Circle()).offset(x: -7, y: -7).help(m.state == .off ? "Quit Live" : "Pause: nothing leaves this Mac")
-                            .transition(.opacity)
-                    }
+                    if m.hover || preview { closeButton }
                 }
-                .onHover { h in withAnimation(.easeOut(duration: 0.12)) { hover = h } }.help(m.ms)
+                .onHover { h in withAnimation(.easeOut(duration: 0.12)) { m.hover = h } }.help(m.ms)
                 if !m.result.isEmpty {
                     HStack(alignment: .firstTextBaseline, spacing: 8) {
                         Image(systemName: m.failed ? "exclamationmark.circle.fill" : "checkmark.circle.fill").font(.system(size: 13)).foregroundStyle(m.failed ? Color.orange : Color.green)
