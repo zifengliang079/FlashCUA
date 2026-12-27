@@ -71,7 +71,7 @@ import SwiftUI
             m.result = long; await shot("07_done_long", after: 800)
             m.result = long + " " + long + " " + long; await shot("08_done_very_long", after: 800)
             m.failed = true; m.result = "The site asked for a sign-in, so I stopped."; await shot("09_failed", after: 800)
-            m.failed = false; m.result = ""; m.problem = "Allow Live under Privacy & Security: Accessibility, then start it again"; await shot("10_problem", after: 800)
+            m.failed = false; m.result = ""; m.problem = "Allow Live under Privacy & Security: System & App Protection Override (macOS 27.3), Device Control and Data Access (27.0 to 27.2) or Accessibility (earlier), then start it again"; await shot("10_problem", after: 800)
             m.problem = ""; m.typed = "x"; m.result = long; await shot("11_typing_with_result", after: 800)
             m.typed = ""; m.result = ""; m.words = ""; await shot("12_back_a", after: 60); await shot("12_back_b", after: 800)
             exit(0)

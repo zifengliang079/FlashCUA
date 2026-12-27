@@ -37,7 +37,7 @@ HEARTBEAT_SECONDS, EVENT_SECONDS = 15, 5
 ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel looks for the server
 IDLE_LOG_SECONDS = 60                                  # while waiting for work, say so this often (shows the claim loop is alive)
 
-BROWSERS = ["Google Chrome", "Safari", "Arc", "Firefox", "Brave Browser", "Microsoft Edge", "Chromium"]
+BROWSERS = ["Google Chrome"]                          # the only browser the agent quits (and opens); LIVE_BROWSER names another
 KEEP_OPEN = ["Live", "Finder"]                         # everything else visible is minimized (VS Code stays running, just out of the way)
 
 UNSEEN = object()                                      # the model server has not been looked at yet (the agent just started)
@@ -122,19 +122,24 @@ def apply_endpoint(result, path=ENDPOINT):
 
 
 def desk_script(browsers=BROWSERS, keep=KEEP_OPEN):
-    """AppleScript that quits every browser (no site from an earlier task is left to interrupt the next one) and minimizes the windows of the
-    other visible apps, so the screen is empty. Apps stay running; only browsers are quit."""
+    """AppleScript that quits the browser if it is running (no site from an earlier task is left to interrupt the next one) and minimizes the
+    windows of the other visible apps, so the screen is empty. Apps stay running; only the browser is quit.
+    Browsers are never named to AppleScript unless a process of that name is running: naming an app that is not installed (even to ask
+    whether it is running) makes macOS open a "Where is <app>?" file dialog."""
     names = lambda items: "{" + ", ".join(json.dumps(n) for n in items) + "}"
     return f"""
 set browsers to {names(browsers)}
 set keepOpen to {names(keep)}
+tell application "System Events" to set alive to name of every application process
 repeat with b in browsers
-    if application b is running then
+    set n to contents of b
+    if n is in alive then
         try
-            tell application b to quit
+            tell application n to quit
         end try
         repeat 50 times
-            if application b is not running then exit repeat
+            tell application "System Events" to set still to name of every application process
+            if n is not in still then exit repeat
             delay 0.1
         end repeat
     end if
@@ -154,10 +159,10 @@ end tell
 
 
 def clear_desk(browser, open_browser):
-    """Empty the screen for a session: quit the browsers, minimize the rest and, when one starts, open one fresh browser window to start from.
+    """Empty the screen for a session: quit the browser, minimize the rest and, when one starts, open one fresh browser window to start from.
     Never raises: a desk that could not be cleared must not fail the step."""
     try:
-        done = subprocess.run(["/usr/bin/osascript", "-e", desk_script()], capture_output=True, text=True, timeout=30)
+        done = subprocess.run(["/usr/bin/osascript", "-e", desk_script([browser])], capture_output=True, text=True, timeout=30)
         if done.returncode:
             print("clearing the desk failed:", done.stderr.strip()[-300:], flush=True)
             return
