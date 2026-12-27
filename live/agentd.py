@@ -161,6 +161,7 @@ end tell
 def clear_desk(browser, open_browser):
     """Empty the screen for a session: quit the browser, minimize the rest and, when one starts, open one fresh browser window to start from.
     Never raises: a desk that could not be cleared must not fail the step."""
+    t0 = time.time()
     try:
         done = subprocess.run(["/usr/bin/osascript", "-e", desk_script([browser])], capture_output=True, text=True, timeout=30)
         if done.returncode:
@@ -169,7 +170,9 @@ def clear_desk(browser, open_browser):
         if open_browser:
             subprocess.run(["/usr/bin/open", "-a", browser, "--args", "--new-window", "about:blank"], capture_output=True, timeout=15)
             time.sleep(2)                                      # let the window appear before the model takes its first look
-        print("desk cleared" + (f", fresh {browser} window open" if open_browser else ""), flush=True)
+        print("desk cleared" + (f", fresh {browser} window open" if open_browser else "") + f" ({time.time() - t0:.0f} s)", flush=True)
+    except subprocess.TimeoutExpired:
+        print(f"clearing the desk timed out after {time.time() - t0:.0f} s: a permission prompt (Automation) or a browser dialog may be waiting on this Mac's screen", flush=True)
     except (OSError, subprocess.SubprocessError) as exc:
         print("clearing the desk failed:", type(exc).__name__, flush=True)
 
@@ -287,8 +290,12 @@ class Agent:
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", step["instruction"], "--seconds", str(step["maxSeconds"]), "--until-done"]
         lines, last_post, proc = [], 0.0, None
+        waited = time.time()
         with self.desk:                                        # the desk is ready before Live looks at it
             pass
+        if time.time() - waited >= 1:
+            print(f"step {step['id']} waited {time.time() - waited:.0f} s for the desk to be cleared", flush=True)
+        began, actions = time.time(), 0
         try:
             if self.launch == "app":
                 proc = self.proc = AppRun(self.live_bin.parents[2], args, step["key"], step["relay"])
@@ -308,12 +315,18 @@ class Agent:
                     if line.startswith("connected in"):
                         self.post(f"/agent/steps/{step['id']}/events", {"text": "connected to the model, waiting for its first action"})
                     m = ACTION.match(line)
+                    actions += bool(m)
                     if m and time.time() - last_post >= EVENT_SECONDS and not END.search(line):
                         last_post = time.time()
                         self.post(f"/agent/steps/{step['id']}/events", {"text": m.group(1)[:300]})
                 proc.wait()
             finally:
                 watchdog.cancel()
+            kind = parse_end(lines)[0]
+            print(f"step {step['id']}: Live exited with code {proc.returncode} after {time.time() - began:.0f} s; {actions} model actions, "
+                  f"result {kind or 'none'}{', stop was requested' if self.stopped else ''}", flush=True)
+            if actions and not kind and not self.stopped:
+                print(f"step {step['id']}: the model acted but never finished; if nothing happened on screen, check Live's permissions line above", flush=True)
             status, text = step_result(*parse_end(lines), self.stopped, tail_of(lines))
             if status == "failed":
                 print(f"step {step['id']} output (exit {proc.returncode}):", *lines[-8:], sep="\n  ", flush=True)
@@ -388,6 +401,9 @@ def main():
     # Through Live.app when it is an app bundle (macOS permissions are Live.app's); LIVE_LAUNCH=direct runs the binary as a child of this script.
     launch = env.get("LIVE_LAUNCH") or ("app" if live_bin.parents[1].name == "Contents" and Path("/usr/bin/open").exists() else "direct")
     print(f"agent {name} connecting to {env['LIVE_AGENT_URL']}", flush=True)
+    macos = subprocess.run(["/usr/bin/sw_vers", "-productVersion"], capture_output=True, text=True).stdout.strip() if Path("/usr/bin/sw_vers").exists() else "?"
+    print(f"settings: launch={launch} live={live_bin} size={env.get('LIVE_SIZE', '1280x736')} macOS={macos} python={sys.version.split()[0]} "
+          f"browser={'off' if env.get('LIVE_CLEAR_DESK') == '0' else env.get('LIVE_BROWSER', 'Google Chrome')} endpoint_sync={'off' if env.get('LIVE_ENDPOINT_SYNC') == '0' else 'on'}", flush=True)
     agent = Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736"), env.get("LIVE_ENDPOINT_SYNC") != "0", launch,
                   None if env.get("LIVE_CLEAR_DESK") == "0" else env.get("LIVE_BROWSER", "Google Chrome"))
 

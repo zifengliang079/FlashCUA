@@ -100,6 +100,7 @@ case "run":                                                   // a session witho
     eyes.truth = opt("truth"); eyes.exactOnly = args.contains("--exact"); let hands = Hands(area: { eyes.area }, pid: args.contains("--hid") ? nil : pid, dry: args.contains("--dry")); let t0 = Clock.ms()
     guard let s = Session(relay: relay, eyes: eyes, hands: hands) else { fail("could not connect") }
     print(String(format: "connected in %.0f ms, round trip %.1f ms", Clock.ms() - t0, s.rtt)); s.onClosed = { print("closed") }
+    print("permissions: accessibility=\(AXIsProcessTrusted()) postEvent=\(CGPreflightPostEventAccess()) screenCapture=\(CGPreflightScreenCaptureAccess()) pid=\(getpid())")      // keys and clicks are dropped without a word when postEvent is false
     let early = args.contains("--until-done"); s.onAction = { n, text, fin in if fin { if early, text.contains("done!") { finished = finished ?? Clock.ms() } else { finished = nil }; print(String(format: "%7.0f  %d %@", Clock.ms() - t0, n, text)) } }
     s.start(); s.ctrl(["settle_ms": num("settle", 0), "after_action": !args.contains("--free")]); if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
     let ears = Ears(); ears.limit = num("limit", 200)
