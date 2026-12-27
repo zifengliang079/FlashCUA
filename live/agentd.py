@@ -10,6 +10,7 @@ to run and hands over the relay and key of the running server with each step.
 
 Settings come from the environment or the repository's .env: LIVE_AGENT_URL (https://<backend>/api/live), LIVE_AGENT_KEY.
 Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1280x736), LIVE_ENDPOINT_SYNC=0 (do not touch ~/live/endpoint.json),
+LIVE_BROWSER (the browser opened fresh when the model starts, default Google Chrome), LIVE_CLEAR_DESK=0 (do not clear the screen around a session),
 LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply).
 
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
@@ -35,6 +36,11 @@ ACTION = re.compile(r"^\s*\d+\s+\d+\s+(.+)$")
 HEARTBEAT_SECONDS, EVENT_SECONDS = 15, 5
 ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel looks for the server
 IDLE_LOG_SECONDS = 60                                  # while waiting for work, say so this often (shows the claim loop is alive)
+
+BROWSERS = ["Google Chrome", "Safari", "Arc", "Firefox", "Brave Browser", "Microsoft Edge", "Chromium"]
+KEEP_OPEN = ["Live", "Finder"]                         # everything else visible is minimized (VS Code stays running, just out of the way)
+
+UNSEEN = object()                                      # the model server has not been looked at yet (the agent just started)
 
 _print = print
 
@@ -115,6 +121,54 @@ def apply_endpoint(result, path=ENDPOINT):
         return "none"
 
 
+def desk_script(browsers=BROWSERS, keep=KEEP_OPEN):
+    """AppleScript that quits every browser (no site from an earlier task is left to interrupt the next one) and minimizes the windows of the
+    other visible apps, so the screen is empty. Apps stay running; only browsers are quit."""
+    names = lambda items: "{" + ", ".join(json.dumps(n) for n in items) + "}"
+    return f"""
+set browsers to {names(browsers)}
+set keepOpen to {names(keep)}
+repeat with b in browsers
+    if application b is running then
+        try
+            tell application b to quit
+        end try
+        repeat 50 times
+            if application b is not running then exit repeat
+            delay 0.1
+        end repeat
+    end if
+end repeat
+tell application "System Events"
+    repeat with p in (every application process whose background only is false)
+        if name of p is not in keepOpen then
+            try
+                repeat with w in (windows of p)
+                    set value of attribute "AXMinimized" of w to true
+                end repeat
+            end try
+        end if
+    end repeat
+end tell
+"""
+
+
+def clear_desk(browser, open_browser):
+    """Empty the screen for a session: quit the browsers, minimize the rest and, when one starts, open one fresh browser window to start from.
+    Never raises: a desk that could not be cleared must not fail the step."""
+    try:
+        done = subprocess.run(["/usr/bin/osascript", "-e", desk_script()], capture_output=True, text=True, timeout=30)
+        if done.returncode:
+            print("clearing the desk failed:", done.stderr.strip()[-300:], flush=True)
+            return
+        if open_browser:
+            subprocess.run(["/usr/bin/open", "-a", browser, "--args", "--new-window", "about:blank"], capture_output=True, timeout=15)
+            time.sleep(2)                                      # let the window appear before the model takes its first look
+        print("desk cleared" + (f", fresh {browser} window open" if open_browser else ""), flush=True)
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("clearing the desk failed:", type(exc).__name__, flush=True)
+
+
 def step_result(kind, text, stopped, tail=""):
     """The status and text reported for a finished step."""
     if stopped:
@@ -186,8 +240,11 @@ class AppRun:
 
 
 class Agent:
-    def __init__(self, backend, live_bin, size, sync=True, launch="app"):
+    def __init__(self, backend, live_bin, size, sync=True, launch="app", browser=None):
         self.api, self.live_bin, self.size, self.sync, self.launch = backend, live_bin, size, sync, launch
+        self.browser = browser                                 # None: leave the desk alone around a session
+        self.session = UNSEEN                                  # a session is the life of one model server: (relay, key) while it is ready, None while it is not
+        self.desk = threading.Lock()                           # clearing the desk takes seconds; a step waits for it rather than racing it
         self.step_id, self.proc, self.stopped = None, None, False
         self.reachable = None                                  # None until the first heartbeat; then whether the backend answered
 
@@ -207,9 +264,11 @@ class Agent:
                 if self.reachable is not False:
                     print("heartbeat failed:", why(exc), "(repeats are not logged until it recovers)", flush=True)
                 self.reachable = False
-            if self.sync:
+            if self.sync or self.browser:
                 try:
-                    did = apply_endpoint(self.api.call("/agent/endpoint", {"name": self.api.name}, 20))
+                    result = self.api.call("/agent/endpoint", {"name": self.api.name}, 20)
+                    self.track_session(result)
+                    did = apply_endpoint(result) if self.sync else None
                     if did in ("wrote", "removed"):
                         print(f"endpoint file {did}", flush=True)
                 except (OSError, ValueError) as exc:
@@ -223,6 +282,8 @@ class Agent:
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", step["instruction"], "--seconds", str(step["maxSeconds"]), "--until-done"]
         lines, last_post, proc = [], 0.0, None
+        with self.desk:                                        # the desk is ready before Live looks at it
+            pass
         try:
             if self.launch == "app":
                 proc = self.proc = AppRun(self.live_bin.parents[2], args, step["key"], step["relay"])
@@ -261,6 +322,22 @@ class Agent:
         self.post(f"/agent/steps/{step['id']}/complete", {"status": status, "text": scrub(text)[:4000]}, retries=5)
         self.step_id = None
         print(f"step {step['id']} ({step['kind']}): {status}", flush=True)
+
+    def track_session(self, result):
+        """A session is the life of the model server, not of a step or run: starting it is the heavy part, so steps that follow each other
+        while it is up keep what is on screen. The desk is cleared when the server becomes ready (also when it comes back under a new key), when it goes,
+        and when this agent starts, whatever the server is doing then: a server that was already up gets its fresh browser, one that is not gets an empty screen."""
+        now = (result["relay"], result["key"]) if result.get("state") == "ready" and result.get("relay") and result.get("key") else None
+        if now == self.session or not self.browser:
+            self.session = now
+            return
+        first, self.session = self.session is UNSEEN, now
+        print(("agent started, " if first else "") + ("model server ready: session starts" if now else "model server not ready: " + ("desk cleared" if first else "session over")), flush=True)
+        threading.Thread(target=self.clear, args=(bool(now),), daemon=True).start()
+
+    def clear(self, open_browser):
+        with self.desk:
+            clear_desk(self.browser, open_browser)
 
     def post(self, path, body, retries=1):
         for attempt in range(retries):
@@ -306,7 +383,8 @@ def main():
     # Through Live.app when it is an app bundle (macOS permissions are Live.app's); LIVE_LAUNCH=direct runs the binary as a child of this script.
     launch = env.get("LIVE_LAUNCH") or ("app" if live_bin.parents[1].name == "Contents" and Path("/usr/bin/open").exists() else "direct")
     print(f"agent {name} connecting to {env['LIVE_AGENT_URL']}", flush=True)
-    agent = Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736"), env.get("LIVE_ENDPOINT_SYNC") != "0", launch)
+    agent = Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736"), env.get("LIVE_ENDPOINT_SYNC") != "0", launch,
+                  None if env.get("LIVE_CLEAR_DESK") == "0" else env.get("LIVE_BROWSER", "Google Chrome"))
 
     def terminate(*_):                                         # live/agent.sh stop: do not leave a Live run behind
         if agent.proc and agent.proc.poll() is None:
