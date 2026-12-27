@@ -618,10 +618,11 @@ class Agent:
             self.clear(True)
             self.dirty = False
         key = step.get("candidateKey")
-        if self.browser and self.person is not None and key != self.person:    # another candidate: nothing of the last one stays on screen
+        if self.browser and self.person is not None and key is not None and key != self.person:    # another candidate: nothing of the last one stays on screen
             print(f"step {step['id']}: another candidate than the last step, clearing the desk", flush=True)
             self.clear(True)
-        self.person = key
+        if key is not None:                                    # a follow-up that names nobody carries on with the same screen and the same person
+            self.person = key
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
