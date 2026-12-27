@@ -97,5 +97,77 @@ class LastStep(unittest.TestCase):
         self.assertFalse(path.exists())
 
 
+class FakeApi:
+    name = "mini"
+
+    def __init__(self, answer=None, error=None):
+        self.answer, self.error, self.calls = answer, error, []
+
+    def call(self, path, body, timeout=30):
+        self.calls.append((path, body))
+        if self.error:
+            raise self.error
+        return self.answer
+
+
+class Candidate(unittest.TestCase):
+    step = {"id": "s1", "kind": "task", "instruction": "Find jobs for candidate:c_42"}
+
+    def agent(self, **kw):
+        return agentd.Agent(FakeApi(**kw), Path("live"), "1280x736")
+
+    def test_reference_from_the_field_or_the_text(self):
+        self.assertEqual(agentd.candidate_ref({"instruction": "x", "candidate": "Ana Souza"}), "Ana Souza")
+        self.assertEqual(agentd.candidate_ref({"instruction": "x", "candidate": {"id": "c_1", "name": "Ana"}}), "c_1")
+        self.assertEqual(agentd.candidate_ref(self.step), "c_42")
+        self.assertIsNone(agentd.candidate_ref({"instruction": "Open the news"}))
+
+    def test_no_reference_fetches_nothing(self):
+        a = self.agent(answer={})
+        step, early = a.with_candidate({"id": "s1", "instruction": "Open the news"})
+        self.assertEqual((early, a.api.calls), (None, []))
+
+    def test_backend_facts_are_not_fetched_again(self):
+        a = self.agent(answer={})
+        self.assertIsNone(a.with_candidate({**self.step, "context": {"name": "Ana"}})[1])
+        self.assertEqual(a.api.calls, [])
+
+    def test_found_adds_facts_and_resume(self):
+        a = self.agent(answer={"found": "one", "candidate": {"name": "Ana Souza", "skills": ["go", "sql"], "phone": ""}, "resume": {"text": "10 years of backend"}})
+        step, early = a.with_candidate(self.step)
+        self.assertIsNone(early)
+        self.assertEqual(step["context"], {"name": "Ana Souza", "skills": '["go","sql"]'})
+        self.assertEqual(a.api.calls[0][0], "/agent/candidate")
+        text = agentd.build_instruction(step, guide=False, device=False)
+        self.assertIn("name: Ana Souza", text)
+        self.assertIn("10 years of backend", text)
+
+    def test_none_ends_the_step_asking_a_person(self):
+        early = self.agent(answer={"found": "none"}).with_candidate(self.step)[1]
+        assert early is not None
+        self.assertEqual((early["status"], early["reason"]), ("needs_human", "candidate"))
+
+    def test_many_lists_the_matches(self):
+        early = self.agent(answer={"found": "many", "matches": [{"id": "c_1", "name": "Ana Souza", "email": "a@x.com"}, {"id": "c_2", "name": "Ana Sousa"}]}).with_candidate(self.step)[1]
+        assert early is not None
+        self.assertEqual(early["status"], "needs_human")
+        self.assertIn("Ana Souza (a@x.com)", early["text"])
+        self.assertIn("Ana Sousa (c_2)", early["text"])
+
+    def test_backend_error_fails_the_step_instead_of_running_without_the_candidate(self):
+        early = self.agent(error=OSError("down")).with_candidate(self.step)[1]
+        assert early is not None
+        self.assertEqual(early["status"], "failed")
+
+    def test_facts_are_capped_and_empty_fields_dropped(self):
+        facts = agentd.candidate_facts({"a": "x" * 3000, "b": "y" * 3000, "c": None, "d": []})
+        self.assertNotIn("c", facts)
+        self.assertLessEqual(len(json.dumps(facts)), agentd.FACTS_CHARS)
+
+    def test_resume_is_only_fetched_over_https(self):
+        self.assertIsNone(agentd.save_resume("file:///etc/passwd", Path(tempfile.mkdtemp()), "resume.pdf"))
+        self.assertIsNone(agentd.save_resume("http://example.com/r.pdf", Path(tempfile.mkdtemp()), "resume.pdf"))
+
+
 if __name__ == "__main__":
     unittest.main()
