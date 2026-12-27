@@ -53,6 +53,7 @@ def clip(text, limit):
 LOOP_TURNS, LOOP_PAIRS, LOOP_SIMILAR = 10, 7, 0.5       # the last 10 turns: when 7 of the 9 neighbouring pairs share half their words, the model is going round in circles
 CHALLENGE_TURNS = 5                                    # ... or when this many of them talk about a human check (CAPTCHA) it cannot pass
 CHALLENGE = re.compile(r"captcha|not a robot|human verification|verify (?:that )?you(?:'re| are) (?:a )?human|security check", re.I)
+ASK_SECONDS = 20                                       # after answer! (the model speaking to a person who is not there), this long without a new action ends the run
 STALL_SECONDS = 90                                     # after the first action, this long without a new one counts as stuck
 STUCK_ACTIONS = 3                                      # a run that ends without a result after this many actions is stuck, not a plain failure
 TRAIL_LIFE = {"outcome": 4, "result": 2, "task": 2, "actions": 1, "flags": 3}     # how many steps later each part of a step's record is still kept (it is forgotten after the longest)
@@ -278,6 +279,7 @@ def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, block
     elif blocked:                                          # ended early by circling(): the same thing again and again, or a human check it cannot pass
         status = "needs_human"
         text = (f"a human check (CAPTCHA) keeps coming up and could not be passed, after {acted} actions." if blocked == "captcha"
+                else f"stuck: the model asked a question that nobody can answer, after {acted} actions." if blocked == "asked"
                 else f"stuck: repeating the same attempts, after {acted} actions.") + (f" Last: {last[-1]}" if last else "")
     elif stalled or acted >= STUCK_ACTIONS:
         status = "needs_human"
@@ -298,7 +300,7 @@ Only when no way is left, or a person has to act (a login, 2FA, a payment, a CAP
 If something failed but another way worked, finish with done!"<the result> | WARNINGS: <what failed>; <what you used instead>".')
 DEVICE = ("This is a Mac: the shortcut key is cmd, never ctrl (cmd+l focuses the browser's address bar, cmd+t opens a tab, cmd+w closes it, "
           "cmd+a selects all, cmd+c and cmd+v copy and paste).")
-FORM_REPORT = ('Nobody can answer you while you work, so never wait for a reply: fill in what the facts cover and leave the rest empty. '
+FORM_REPORT = ('No one is watching or replying while you work, so never wait for anyone: keep going on your own, fill in what the facts cover and leave the rest empty. '
                'When you stop, say it in your last words: if every field is filled in, done!"All fields filled in." If any field is empty, done!"Filled in: <the fields>. | NEEDS HUMAN: <field>: <why>; <field>: <why>".')
 GUIDE_DEFER = (' Do not stop for one item that needs a person when the rest does not depend on it: leave it out, never invent a value, do not submit a form that is missing a required value, \
 carry on with the rest and finish with done!"<what you did> | NEEDS HUMAN: <item>; <item>".')
@@ -563,9 +565,9 @@ def build_instruction(step, guide=True, device=True, browser=None):
     if step.get("moreIndex"):
         example = step["moreIndex"].split(": ", 1)[-1].split(",")[0].split(" (")[0]
         parts.append(step["moreIndex"] + " If a field asks for something the facts do not have, do not guess and do not stop: finish with done!\"need: " + example + "\" "
-                     "(one item from that list) and you will get that text and carry on from what is on screen. If the answer is \"no more\", leave the field out and say so at the end.")
+                     "(one item from that list) and you will get that text and carry on from what is on screen. If you are told there is no more, leave the field out and say so at the end.")
     if step.get("moreGot"):
-        parts.append("Answer to your request: " + step["moreGot"] + " The page is already open and may be half filled in: look at the screen and carry on, do not redo what is done.")
+        parts.append("Reply to your request: " + step["moreGot"] + " The page is already open and may be half filled in: look at the screen and carry on, do not redo what is done.")
     if step.get("coverLetters"):
         parts.append("Cover letters already written (each for one application; reuse one only where it fits the job): " + str(step["coverLetters"]))
     files = step.get("files") or []
@@ -862,7 +864,7 @@ class Agent:
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
         lines, last_post, proc = [], 0.0, None
-        pulse = {"at": None, "stalled": False, "blocked": None}  # when the latest action came (None before the first), whether it was too long ago, and whether circling() ended the run
+        pulse = {"at": None, "stalled": False, "blocked": None, "asked": False}  # when the latest action came (None before the first), whether it was too long ago, and whether circling() ended the run
         waited = time.time()
         with self.desk:                                        # the desk is ready before Live looks at it
             pass
@@ -882,6 +884,11 @@ class Agent:
 
             def stall_watch():                                 # a model that has stopped acting (and said nothing final) is stuck: do not wait for the time limit
                 while not ended.wait(5):
+                    if pulse["at"] and pulse["asked"] and time.time() - pulse["at"] >= ASK_SECONDS and proc.poll() is None:
+                        pulse["blocked"] = "asked"
+                        print(f"step {step['id']}: the model asked a question and nobody can answer it, ending it", flush=True)
+                        proc.terminate()
+                        return
                     if pulse["at"] and time.time() - pulse["at"] >= STALL_SECONDS and proc.poll() is None:
                         pulse["stalled"] = True
                         print(f"step {step['id']}: no new action for {STALL_SECONDS} s, treating it as stuck", flush=True)
@@ -901,6 +908,7 @@ class Agent:
                     actions += bool(m)
                     if m:
                         pulse["at"] = time.time()
+                        pulse["asked"] = "«answer!" in m.group(1)
                         if actions >= LOOP_TURNS and actions % 2 == 0 and not pulse["blocked"]:
                             pulse["blocked"] = circling(lines)
                             if pulse["blocked"]:

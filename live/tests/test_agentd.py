@@ -440,14 +440,24 @@ class MoreText(unittest.TestCase):
         self.assertIn("stuck: no new action", result["text"])
         self.assertIsNone(agentd.need_of(result))
 
+    def test_a_question_nobody_can_answer_ends_the_run_as_needing_a_person(self):
+        result = agentd.outcome(None, "", False, acted=1, last=["«answer!»"], blocked="asked")
+        self.assertEqual(result["status"], "needs_human")
+        self.assertIn("asked a question that nobody can answer", result["text"])
+        self.assertEqual(result["reason"], "stuck")
+
+    def test_the_closing_words_do_not_use_the_word_the_model_answers_with(self):
+        text = agentd.build_instruction({"instruction": "Fill the form", "context": {"name": "Jane"}, "moreIndex": "More on request: education.", "moreGot": "x"}, guide=False, device=False)
+        self.assertNotIn("answer", text.lower())
+
     def test_a_form_task_is_told_to_say_what_it_filled_and_what_it_left_out(self):
         facts = {"instruction": "Fill the form at https://jobs.ashbyhq.com/x", "context": {"name": "Jane"}}
         text = agentd.build_instruction(facts, guide=False, device=False)
-        self.assertIn("never wait for a reply", text)
+        self.assertIn("never wait for anyone", text)
         self.assertIn("All fields filled in.", text)
         self.assertIn("NEEDS HUMAN: <field>: <why>", text)
-        self.assertNotIn("never wait for a reply", agentd.build_instruction({"instruction": "Open the news"}, guide=False, device=False))
-        self.assertNotIn("never wait for a reply", agentd.build_instruction({**facts, "instruction": "Find jobs for them"}, guide=False, device=False))
+        self.assertNotIn("never wait for anyone", agentd.build_instruction({"instruction": "Open the news"}, guide=False, device=False))
+        self.assertNotIn("never wait for anyone", agentd.build_instruction({**facts, "instruction": "Find jobs for them"}, guide=False, device=False))
         kind, said = agentd.parse_end(['«done!"Filled in: name, email. | NEEDS HUMAN: preferred pronouns: not on file; cover letter: none"»'])
         result = agentd.outcome(kind, said, False)
         self.assertEqual((result["status"], result["deferred"]), ("needs_human", ["preferred pronouns: not on file", "cover letter: none"]))
