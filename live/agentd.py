@@ -11,7 +11,8 @@ to run and hands over the relay and key of the running server with each step.
 Settings come from the environment or the repository's .env: LIVE_AGENT_URL (https://<backend>/api/live), LIVE_AGENT_KEY.
 Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1280x736), LIVE_ENDPOINT_SYNC=0 (do not touch ~/live/endpoint.json),
 LIVE_BROWSER (the browser opened fresh when the model starts, default Google Chrome), LIVE_CLEAR_DESK=0 (do not clear the screen around a session),
-LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply).
+LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply),
+LIVE_HUMAN_GUIDE=0 (do not add the "when to ask a person" words to the instruction of a step).
 
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
@@ -32,10 +33,18 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 END = re.compile(r'\b(done|fail)!"((?:[^"\\]|\\.)*)"')
+END_BARE = re.compile(r'«(done|fail)!([^"»][^»]*)»')       # the model sometimes leaves the quotes out: «done!Berlin is the largest.»
 ACTION = re.compile(r"^\s*\d+\s+\d+\s+(.+)$")
 HEARTBEAT_SECONDS, EVENT_SECONDS = 15, 5
 ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel looks for the server
 IDLE_LOG_SECONDS = 60                                  # while waiting for work, say so this often (shows the claim loop is alive)
+LAST_STEP = Path.home() / "live" / "last_step.json"    # the step that last ended needing a person, for a rerun from the panel
+STALL_SECONDS = 90                                     # after the first action, this long without a new one counts as stuck
+STUCK_ACTIONS = 3                                      # a run that ends without a result after this many actions is stuck, not a plain failure
+HISTORY_LIMIT = 1500                                   # characters of the previous attempt given to a rerun
+TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS)\s*:\s*", re.I)
+REASONS = [("captcha", ("captcha", "not a robot", "robot")), ("login", ("log in", "login", "sign in", "password", "2fa", "two-factor", "verification code")),
+           ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus"))]
 
 BROWSERS = ["Google Chrome"]                          # the only browser the agent quits (and opens); LIVE_BROWSER names another
 KEEP_OPEN = ["Live", "Finder"]                         # everything else visible is minimized (VS Code stays running, just out of the way)
@@ -73,18 +82,23 @@ class Backend:
 
 
 def parse_end(lines):
-    """('done'|'fail'|None, text) from the last done!"..."/fail!"..." the model said."""
-    found = None
-    for line in lines:
-        for m in END.finditer(line):
-            found = m
+    """('done'|'fail'|None, text) from the last done!"..."/fail!"..." the model said (also without the quotes, inside « »)."""
+    found = None                                           # (line number, position in it, match): the last one in the output wins
+    for n, line in enumerate(lines):
+        for pattern in (END, END_BARE):
+            for m in pattern.finditer(line):
+                if found is None or (n, m.start()) >= found[:2]:
+                    found = (n, m.start(), m)
     if not found:
         return None, ""
+    m = found[2]
+    if m.re is END_BARE:
+        return m.group(1), m.group(2).strip()
     try:
-        text = json.loads('"' + found.group(2) + '"')
+        text = json.loads('"' + m.group(2) + '"')
     except ValueError:
-        text = found.group(2)
-    return found.group(1), text
+        text = m.group(2)
+    return m.group(1), text
 
 
 def why(exc):
@@ -177,15 +191,79 @@ def clear_desk(browser, open_browser):
         print("clearing the desk failed:", type(exc).__name__, flush=True)
 
 
-def step_result(kind, text, stopped, tail=""):
-    """The status and text reported for a finished step."""
+def split_tails(text):
+    """(text, deferred, warnings) from '<what was done> | NEEDS HUMAN: a; b | WARNINGS: c': the two tails the model may add to its last words."""
+    head, *rest = TAILS.split(text)
+    found = {"needs human": [], "warnings": []}
+    for label, body in zip(rest[::2], rest[1::2]):
+        found[label.lower()] += [item.strip() for item in body.split(";") if item.strip()]
+    return head.strip(), found["needs human"], found["warnings"]
+
+
+def reason_of(text):
+    """Why a person is needed, as one word the backend can show: captcha, login, stuck, confusing, other."""
+    low = text.lower()
+    return next((name for name, words in REASONS if any(w in low for w in words)), "other")
+
+
+def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False):
+    """What is reported for a finished step: status and text, and for a step that needs a person or has warnings, the details that go with them."""
+    text, deferred, warnings = split_tails(text)
     if stopped:
-        return "stopped", "Stopped on request."
-    if kind == "done":
-        return "done", text
-    if kind == "fail":
-        return ("needs_human", text[6:].strip() or text) if text.lower().startswith("human:") else ("failed", text)
-    return "failed", "Ended without a result (time limit, or the connection was lost)." + (f" Live said: {tail}" if tail else "")
+        status, text = "stopped", "Stopped on request."
+    elif kind == "done":
+        status = "needs_human" if deferred else "done"
+    elif kind == "fail":
+        human = text.lower().startswith("human:")
+        status, text = ("needs_human", text[6:].strip() or text) if human else ("failed", text)
+    elif stalled or acted >= STUCK_ACTIONS:
+        status = "needs_human"
+        text = f"stuck: no new action for {STALL_SECONDS} s after {acted} actions." if stalled else f"stuck: ended without a result after {acted} actions (time limit, or the connection was lost)."
+        text += f" Last: {last[-1]}" if last else ""
+    else:
+        status, text = "failed", "Ended without a result (time limit, or the connection was lost)." + (f" Live said: {tail}" if tail else "")
+    out = {"status": status, "text": text}
+    if status == "needs_human":
+        out |= {"reason": reason_of(text), "partial": bool(deferred), "deferred": deferred, "lastActions": list(last)}
+    if warnings:
+        out["warnings"] = warnings
+    return out
+
+
+GUIDE = ('If something blocks you, first try another way to the same goal (another search engine, site or method; at most two tries on each). \
+Only when no way is left, or a person has to act (a login, 2FA, a payment, a CAPTCHA you cannot pass), finish with fail!"human: <what the person must do>. Done so far: <what you have already finished>". \
+If something failed but another way worked, finish with done!"<the result> | WARNINGS: <what failed>; <what you used instead>".')
+GUIDE_DEFER = (' Do not stop for one item that needs a person when the rest does not depend on it: leave it out, never invent a value, do not submit a form that is missing a required value, \
+carry on with the rest and finish with done!"<what you did> | NEEDS HUMAN: <item>; <item>".')
+
+
+def build_instruction(step, guide=True):
+    """The words given to the model: the task, then the facts it may use, the sources it may try, how to ask for a person, and for a rerun what the last attempt did."""
+    parts = [step["instruction"]]
+    if step.get("context"):
+        facts = step["context"]
+        parts.append("Facts you may use (use nothing else to fill anything in): " + (", ".join(f"{k}: {v}" for k, v in facts.items()) if isinstance(facts, dict) else str(facts)))
+    if step.get("sources"):
+        parts.append("Sources you may use: " + ", ".join(map(str, step["sources"])) + ".")
+    if guide:
+        parts.append(GUIDE + (GUIDE_DEFER if step.get("mode") == "defer" else ""))
+    if step.get("previous"):
+        parts.append("Previous attempt, stopped because a person was needed (a person has since dealt with it; carry on from what is on screen and do not redo what is done): " + str(step["previous"])[:HISTORY_LIMIT])
+    return " ".join(parts)
+
+
+def note_last_step(step, result, path=LAST_STEP):
+    """Keep the step that needs a person where the panel can offer a rerun of it; a step that ended any other way clears it."""
+    try:
+        if result["status"] != "needs_human":
+            path.unlink(missing_ok=True)
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"stepId": step["id"], "runId": step.get("runId"), "instruction": step["instruction"], "at": time.time(), **result}, f)
+    except OSError as exc:
+        print("could not write the last step:", type(exc).__name__, flush=True)
 
 
 class AppRun:
@@ -288,8 +366,9 @@ class Agent:
         print(f"step {step['id']} ({step['kind']}) claimed, launching Live via {self.launch}", flush=True)
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
-        args = ["run", "--relay", step["relay"], "--size", self.size, "--say", step["instruction"], "--seconds", str(step["maxSeconds"]), "--until-done"]
+        args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0"), "--seconds", str(step["maxSeconds"]), "--until-done"]
         lines, last_post, proc = [], 0.0, None
+        recent, pulse = [], {"at": None, "stalled": False}      # the last actions; when the latest one came (None before the first) and whether it was too long ago
         waited = time.time()
         with self.desk:                                        # the desk is ready before Live looks at it
             pass
@@ -305,6 +384,16 @@ class Agent:
                 stream = proc.stdout
             watchdog = threading.Timer(step["maxSeconds"] + 45, proc.kill)
             watchdog.start()
+            ended = threading.Event()
+
+            def stall_watch():                                 # a model that has stopped acting (and said nothing final) is stuck: do not wait for the time limit
+                while not ended.wait(5):
+                    if pulse["at"] and time.time() - pulse["at"] >= STALL_SECONDS and proc.poll() is None:
+                        pulse["stalled"] = True
+                        print(f"step {step['id']}: no new action for {STALL_SECONDS} s, treating it as stuck", flush=True)
+                        proc.terminate()
+                        return
+            threading.Thread(target=stall_watch, daemon=True).start()
             self.post(f"/agent/steps/{step['id']}/events", {"text": "starting Live on the Mac"})
             try:
                 for raw in stream:
@@ -316,30 +405,36 @@ class Agent:
                         self.post(f"/agent/steps/{step['id']}/events", {"text": "connected to the model, waiting for its first action"})
                     m = ACTION.match(line)
                     actions += bool(m)
-                    if m and time.time() - last_post >= EVENT_SECONDS and not END.search(line):
+                    if m:
+                        pulse["at"] = time.time()
+                        recent = (recent + [m.group(1)[:120]])[-5:]
+                    if m and time.time() - last_post >= EVENT_SECONDS and not END.search(line) and not END_BARE.search(line):
                         last_post = time.time()
                         self.post(f"/agent/steps/{step['id']}/events", {"text": m.group(1)[:300]})
                 proc.wait()
             finally:
                 watchdog.cancel()
+                ended.set()
             kind = parse_end(lines)[0]
             print(f"step {step['id']}: Live exited with code {proc.returncode} after {time.time() - began:.0f} s; {actions} model actions, "
                   f"result {kind or 'none'}{', stop was requested' if self.stopped else ''}", flush=True)
             if actions and not kind and not self.stopped:
                 print(f"step {step['id']}: the model acted but never finished; if nothing happened on screen, check Live's permissions line above", flush=True)
-            status, text = step_result(*parse_end(lines), self.stopped, tail_of(lines))
-            if status == "failed":
+            result = outcome(*parse_end(lines), self.stopped, tail_of(lines), actions, recent, pulse["stalled"])
+            if result["status"] == "failed":
                 print(f"step {step['id']} output (exit {proc.returncode}):", *lines[-8:], sep="\n  ", flush=True)
         except Exception as exc:                               # whatever it is, report the step and keep the agent alive
             print(f"step {step['id']} crashed: {type(exc).__name__}: {exc}", flush=True)
-            status, text = "failed", f"the agent could not run the step: {type(exc).__name__}"
+            result = {"status": "failed", "text": f"the agent could not run the step: {type(exc).__name__}"}
         finally:
             self.proc = None
             if isinstance(proc, AppRun):
                 proc.cleanup()
-        self.post(f"/agent/steps/{step['id']}/complete", {"status": status, "text": scrub(text)[:4000]}, retries=5)
+        result = {k: ([scrub(i) for i in v] if isinstance(v, list) else scrub(v)[:4000] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
+        note_last_step(step, result)
+        self.post(f"/agent/steps/{step['id']}/complete", result, retries=5)
         self.step_id = None
-        print(f"step {step['id']} ({step['kind']}): {status}", flush=True)
+        print(f"step {step['id']} ({step['kind']}): {result['status']}" + (f" ({result['reason']})" if result.get("reason") else ""), flush=True)
 
     def track_session(self, result):
         """A session is the life of the model server, not of a step or run: starting it is the heavy part, so steps that follow each other

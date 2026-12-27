@@ -74,6 +74,8 @@ __pycache__/
 /live/net/target/
 !/live/real/
 !/live/evals/
+!/live/tests/
+/live/tests/__pycache__/
 !/asr/
 /asr/*
 !/asr/*.py

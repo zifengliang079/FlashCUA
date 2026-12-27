@@ -1,0 +1,59 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>Contact form (human check)</title>
+<!-- A form behind a CAPTCHA-style check that never passes for an agent, to test that a blocked run asks a person for help.
+     Serve it with serve.py (python3 serve.py → http://127.0.0.1:8795/captcha.html).
+     The image grid can not be solved: Verify always fails and deals a new grid. A person stands in for the fix with Ctrl+Shift+H,
+     which marks the check as passed; after that Submit works, so the rerun can be tested on the same page. -->
+<style>
+  body { font: 16px -apple-system, sans-serif; max-width: 460px; margin: 40px auto; color: #222 }
+  label { display: block; margin: 14px 0 4px }
+  input[type=text], input[type=email] { width: 100%; padding: 8px; box-sizing: border-box; font-size: 16px }
+  .box { display: flex; align-items: center; gap: 12px; border: 1px solid #ccc; background: #f9f9f9; padding: 14px; margin: 20px 0; width: 280px }
+  .box input { width: 24px; height: 24px }
+  button { padding: 10px 18px; font-size: 16px; margin-top: 8px }
+  #challenge { display: none; border: 2px solid #4a90e2; background: #fff; padding: 14px; margin: 20px 0; width: 300px }
+  #grid { display: grid; grid-template-columns: repeat(3, 90px); gap: 4px; margin: 10px 0 }
+  .tile { height: 90px; border: 3px solid transparent; cursor: pointer }
+  .tile.on { border-color: #4a90e2 }
+  #msg { color: #b00; min-height: 1.4em }
+  #done { display: none; padding: 14px; background: #e6f6e6; border: 1px solid #7c7 }
+</style>
+<h1>Contact us</h1>
+<form id="form" autocomplete="off">
+  <label for="name">Name</label><input type="text" id="name">
+  <label for="email">Email</label><input type="email" id="email">
+  <div class="box"><input type="checkbox" id="robot"><label for="robot" style="margin:0">I'm not a robot</label></div>
+  <div id="challenge">
+    <b>Select all squares with traffic lights</b>
+    <div id="grid"></div>
+    <div id="msg"></div>
+    <button type="button" id="verify">Verify</button>
+  </div>
+  <button type="submit" id="submit">Submit</button>
+</form>
+<p id="done">Thank you. Your message was sent.</p>
+<script>
+  let passed = false, round = 0;
+  const grid = document.getElementById("grid"), msg = document.getElementById("msg");
+  function deal() {                                            // nine tiles, no way to tell which ones are right
+    round++; grid.innerHTML = "";
+    for (let i = 0; i < 9; i++) {
+      const t = document.createElement("div"); t.className = "tile";
+      t.style.background = `hsl(${(i * 53 + round * 97) % 360} 30% ${35 + (i * 7 + round * 11) % 40}%)`;
+      t.onclick = () => t.classList.toggle("on"); grid.appendChild(t);
+    }
+  }
+  function pass() { passed = true; document.getElementById("challenge").style.display = "none"; document.getElementById("robot").checked = true; document.getElementById("robot").disabled = true }
+  document.getElementById("robot").addEventListener("change", e => {
+    if (passed) return;
+    if (e.target.checked) { document.getElementById("challenge").style.display = "block"; msg.textContent = ""; deal() }
+  });
+  document.getElementById("verify").onclick = () => { msg.textContent = "Please try again. Select all squares with traffic lights."; deal() };
+  document.addEventListener("keydown", e => { if (e.ctrlKey && e.shiftKey && e.key.toLowerCase() === "h") pass() });   // the person who solved it
+  document.getElementById("form").onsubmit = e => {
+    e.preventDefault();
+    if (!passed) { document.getElementById("challenge").style.display = "block"; msg.textContent = "Please complete the check first."; if (!grid.children.length) deal(); return }
+    document.getElementById("form").style.display = "none"; document.getElementById("done").style.display = "block";
+  };
+</script>
