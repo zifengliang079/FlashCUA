@@ -77,7 +77,13 @@ class Instruction(unittest.TestCase):
         self.assertLess(text.count("x"), agentd.HISTORY_LIMIT + 1)
 
     def test_guide_can_be_left_out(self):
-        self.assertEqual(agentd.build_instruction(self.step, guide=False), "Fill in the form")
+        self.assertEqual(agentd.build_instruction(self.step, guide=False, device=False), "Fill in the form")
+
+    def test_the_model_is_told_it_is_on_a_mac(self):
+        text = agentd.build_instruction(self.step, guide=False, browser="Google Chrome")
+        self.assertIn("cmd, never ctrl", text)
+        self.assertIn("Google Chrome is already open", text)
+        self.assertNotIn("is already open", agentd.build_instruction(self.step, guide=False))
 
 
 class LastStep(unittest.TestCase):

@@ -13,6 +13,7 @@ Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1
 LIVE_BROWSER (the browser opened fresh when the model starts, default Google Chrome), LIVE_CLEAR_DESK=0 (do not clear the screen around a session),
 LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply),
 LIVE_HUMAN_GUIDE=0 (do not add the "when to ask a person" words to the instruction of a step).
+LIVE_DEVICE_NOTE=0 (do not tell the model it is on a Mac: cmd, not ctrl, and that the browser is open).
 
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
@@ -233,13 +234,17 @@ def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False):
 GUIDE = ('If something blocks you, first try another way to the same goal (another search engine, site or method; at most two tries on each). \
 Only when no way is left, or a person has to act (a login, 2FA, a payment, a CAPTCHA you cannot pass), finish with fail!"human: <what the person must do>. Done so far: <what you have already finished>". \
 If something failed but another way worked, finish with done!"<the result> | WARNINGS: <what failed>; <what you used instead>".')
+DEVICE = ("This is a Mac: the shortcut key is cmd, never ctrl (cmd+l focuses the browser's address bar, cmd+t opens a tab, cmd+w closes it, "
+          "cmd+a selects all, cmd+c and cmd+v copy and paste).")
 GUIDE_DEFER = (' Do not stop for one item that needs a person when the rest does not depend on it: leave it out, never invent a value, do not submit a form that is missing a required value, \
 carry on with the rest and finish with done!"<what you did> | NEEDS HUMAN: <item>; <item>".')
 
 
-def build_instruction(step, guide=True):
+def build_instruction(step, guide=True, device=True, browser=None):
     """The words given to the model: the task, then the facts it may use, the sources it may try, how to ask for a person, and for a rerun what the last attempt did."""
     parts = [step["instruction"]]
+    if device:
+        parts.append(DEVICE + (f" {browser} is already open in a fresh window." if browser else ""))
     if step.get("context"):
         facts = step["context"]
         parts.append("Facts you may use (use nothing else to fill anything in): " + (", ".join(f"{k}: {v}" for k, v in facts.items()) if isinstance(facts, dict) else str(facts)))
@@ -366,7 +371,7 @@ class Agent:
         print(f"step {step['id']} ({step['kind']}) claimed, launching Live via {self.launch}", flush=True)
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
-        args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0"), "--seconds", str(step["maxSeconds"]), "--until-done"]
+        args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
         lines, last_post, proc = [], 0.0, None
         recent, pulse = [], {"at": None, "stalled": False}      # the last actions; when the latest one came (None before the first) and whether it was too long ago
         waited = time.time()
