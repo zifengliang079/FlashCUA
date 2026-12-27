@@ -55,6 +55,8 @@ CHALLENGE_TURNS = 5                                    # ... or when this many o
 CHALLENGE = re.compile(r"captcha|not a robot|human verification|verify (?:that )?you(?:'re| are) (?:a )?human|security check", re.I)
 STALL_SECONDS = 90                                     # after the first action, this long without a new one counts as stuck
 STUCK_ACTIONS = 3                                      # a run that ends without a result after this many actions is stuck, not a plain failure
+TRAIL_LIFE = {"outcome": 4, "result": 2, "task": 2, "actions": 1, "flags": 3}     # how many steps later each part of a step's record is still kept (it is forgotten after the longest)
+TRAIL_RESULT, TRAIL_OUTCOME = 1200, 160                # characters of a step's result, and of its one-line outcome (the result's first sentence)
 HISTORY_LIMIT = 1500                                   # characters of the previous attempt given to a rerun
 CANDIDATE_DIR = Path.home() / "live" / "candidate"     # a candidate's resume file, for the length of one step
 CANDIDATE = re.compile(r"\bcandidate[:=]\s*([\w.@-]+)", re.I)   # an explicit reference in the Slack text: candidate:c_123
@@ -263,6 +265,8 @@ def reason_of(text):
 
 def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, blocked=None):
     """What is reported for a finished step: status and text, and for a step that needs a person or has warnings, the details that go with them."""
+    if stalled:                                            # Live ends itself 1.5 s after a real done!: a run that sat idle for STALL_SECONDS never said one, even if its thinking quoted one
+        kind, text = None, ""
     text, deferred, warnings = split_tails(text)
     if stopped:
         status, text = "stopped", "Stopped on request."
@@ -294,6 +298,8 @@ Only when no way is left, or a person has to act (a login, 2FA, a payment, a CAP
 If something failed but another way worked, finish with done!"<the result> | WARNINGS: <what failed>; <what you used instead>".')
 DEVICE = ("This is a Mac: the shortcut key is cmd, never ctrl (cmd+l focuses the browser's address bar, cmd+t opens a tab, cmd+w closes it, "
           "cmd+a selects all, cmd+c and cmd+v copy and paste).")
+FORM_REPORT = ('Nobody can answer you while you work, so never wait for a reply: fill in what the facts cover and leave the rest empty. '
+               'When you stop, say it in your last words: if every field is filled in, done!"All fields filled in." If any field is empty, done!"Filled in: <the fields>. | NEEDS HUMAN: <field>: <why>; <field>: <why>".')
 GUIDE_DEFER = (' Do not stop for one item that needs a person when the rest does not depend on it: leave it out, never invent a value, do not submit a form that is missing a required value, \
 carry on with the rest and finish with done!"<what you did> | NEEDS HUMAN: <item>; <item>".')
 
@@ -419,7 +425,7 @@ class More:
 
     def __init__(self, sections, hints=None, requests=MORE_REQUESTS, chars=MORE_CHARS):
         self.parts = {name: split_text(text) for name, text in sections.items() if text.strip()}
-        self.hints, self.left, self.chars, self.got = hints or {}, requests, chars, []
+        self.hints, self.left, self.chars, self.got, self.missing = hints or {}, requests, chars, [], []
 
     def index(self):
         if not self.parts:
@@ -436,7 +442,9 @@ class More:
         name, part = re.sub(r"\s+", " ", (m.group(1) if m else request).strip(" ,;")), int(m.group(2) or 1) if m else 1
         parts = self.parts.get(name)
         if not parts:
-            return f"There is no '{name[:40]}'. Ask for one item. {self.index()}"
+            self.missing.append(name[:40])                 # something a form asked for that is not on file: the report says so, whatever the model's last words are
+            return (f"Nothing called '{name[:40]}' is on file for this candidate, so leave that field out and say so at the end. "
+                    f"Carry on with the other fields. (Ask only for an item of the list: {self.index().removeprefix('More on request: ')})")
         if part > len(parts):
             return f"There is no part {part} of {name}; it has {len(parts)}."
         text = parts[part - 1]
@@ -452,6 +460,17 @@ class More:
         """What goes into the next prompt: the text asked for so far, what is left, and the index while there is anything left to ask."""
         left = f"{self.left} request{'s' if self.left != 1 else ''} left." if self.left > 0 else NO_MORE
         return {"moreIndex": self.index() if self.left > 0 else "", "moreGot": "\n\n".join(([note] if note else []) + self.got + [left])}
+
+
+def with_missing(result, missing):
+    """The result with the fields the model needed and the candidate has nothing on: a finished step becomes one that needs a person, and says which fields are empty."""
+    items = [f"{name}: not on file for this candidate" for name in dict.fromkeys(missing)]
+    if not items or result.get("status") not in ("done", "needs_human"):
+        return result
+    deferred = [*result.get("deferred", []), *[i for i in items if i not in result.get("deferred", [])]]
+    text = str(result.get("text") or "").strip()
+    return {**result, "status": "needs_human", "reason": result.get("reason") or "other", "partial": True, "deferred": deferred,
+            "text": (text + " | " if text else "") + "NEEDS HUMAN: " + "; ".join(items)}
 
 
 def need_of(result):
@@ -546,7 +565,7 @@ def build_instruction(step, guide=True, device=True, browser=None):
         parts.append(step["moreIndex"] + " If a field asks for something the facts do not have, do not guess and do not stop: finish with done!\"need: " + example + "\" "
                      "(one item from that list) and you will get that text and carry on from what is on screen. If the answer is \"no more\", leave the field out and say so at the end.")
     if step.get("moreGot"):
-        parts.append("Text you asked for: " + step["moreGot"] + " The page is already open and may be half filled in: look at the screen and carry on, do not redo what is done.")
+        parts.append("Answer to your request: " + step["moreGot"] + " The page is already open and may be half filled in: look at the screen and carry on, do not redo what is done.")
     if step.get("coverLetters"):
         parts.append("Cover letters already written (each for one application; reuse one only where it fits the job): " + str(step["coverLetters"]))
     files = step.get("files") or []
@@ -564,11 +583,40 @@ def build_instruction(step, guide=True, device=True, browser=None):
         parts.append("Search for jobs by each candidate's conditions, and keep to them. " + REPORT)
     if step.get("sources"):
         parts.append("Sources you may use: " + ", ".join(map(str, step["sources"])) + ".")
+    if step.get("context") and not looks_for_jobs(step["instruction"]):
+        parts.append(FORM_REPORT)
     if guide:
         parts.append(GUIDE + (GUIDE_DEFER if step.get("mode") == "defer" else ""))
+    if step.get("trail"):
+        parts.append("Steps before this one on this screen, newest first (the older, the shorter; the page may have changed since, so trust the screen over this): " + step["trail"])
     if step.get("previous"):
         parts.append("Previous attempt, stopped because a person was needed (a person has since dealt with it; carry on from what is on screen and do not redo what is done): " + str(step["previous"])[:HISTORY_LIMIT])
     return " ".join(parts)
+
+
+class Trail:
+    """What the last few steps did, for the next step on the same screen. A step's record is in parts, each with its own life (TRAIL_LIFE): after every
+    step the parts that have outlived it are dropped whole, so the oldest records are only a status and a line, and the play-by-play goes first.
+    Kept in the agent's memory only (never written out), and dropped when the desk is cleared, since the screen then starts over."""
+    def __init__(self, life=TRAIL_LIFE):
+        self.life, self.steps = life, []                   # newest first: {"status", and the parts "outcome", "result", "task", "actions", "flags" that are still alive}
+
+    def add(self, task, status, text, last=(), deferred=(), warnings=()):
+        text = " ".join(str(text).split())
+        flags = "; ".join(p for p in (("needs a person: " + "; ".join(map(str, deferred))) if deferred else "", ("warnings: " + "; ".join(map(str, warnings))) if warnings else "") if p)
+        record = {"status": status, "outcome": re.split(r"(?<=[.!?]) ", text, 1)[0][:TRAIL_OUTCOME], "result": text[:TRAIL_RESULT], "task": " ".join(str(task).split()),
+                  "actions": "; ".join(map(str, list(last or ())[-3:])), "flags": flags}
+        self.steps.insert(0, record)
+        self.steps = [{k: v for k, v in r.items() if k == "status" or (v and self.life.get(k, 0) >= age)} for age, r in enumerate(self.steps, 1) if age <= max(self.life.values())]
+
+    def text(self):
+        lines = []
+        for age, r in enumerate(self.steps, 1):
+            what = r["result"] if "result" in r else r.get("outcome", "")      # the result holds the outcome: the one line is only for when the result is gone
+            line = (f"task {r['task']!r}, " if "task" in r else "") + r["status"] + (f": {what}" if what else "")
+            line += (f" [last actions: {r['actions']}]" if "actions" in r else "") + (f" [{r['flags']}]" if "flags" in r else "")
+            lines.append(f"{age} step{'s' if age > 1 else ''} ago - {line}")
+        return "\n".join(lines)
 
 
 def note_last_step(step, result, path=LAST_STEP):
@@ -652,8 +700,7 @@ class Agent:
         self.session = UNSEEN                                  # a session is the life of one model server: (relay, key) while it is ready, None while it is not
         self.desk = threading.Lock()                           # clearing the desk takes seconds; a step waits for it rather than racing it
         self.step_id, self.proc, self.stopped = None, None, False
-        self.person = None                                     # the candidate of the last step: the next candidate gets a clean screen
-        self.dirty = False                                     # the last step ended needing a person or failing: its page may still be on screen
+        self.trail = Trail()                                   # what the last steps did, for the next one
         self.reachable = None                                  # None until the first heartbeat; then whether the backend answered
 
     def heartbeats(self):
@@ -766,7 +813,6 @@ class Agent:
 
     def finish(self, step, result, scrub=lambda t: t):
         """Report a finished step to the backend (and keep the panel's last-step file in step with it)."""
-        self.dirty = result["status"] in ("needs_human", "failed")
         self.more = None
         result = {k: ([scrub(i) for i in v] if isinstance(v, list) else scrub(v)[:REPORT_CHARS] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
         note_last_step(step, result)
@@ -781,16 +827,12 @@ class Agent:
         step, early = self.with_candidate(step)
         if early:
             return self.finish(step, early)
-        if self.browser and self.dirty:                        # a step that was left blocked must not leave its page for the next one
-            print(f"step {step['id']}: the last step did not finish, starting from a fresh window", flush=True)
+        if self.browser and (step.get("clear") or step["kind"] == "clear"):    # the desk is cleared only when an admin says so (or when the model server comes or goes): what a person left on screen stays for the next step
+            print(f"step {step['id']}: an admin asked for a clear desk", flush=True)
             self.clear(True)
-            self.dirty = False
-        key = step.get("candidateKey")
-        if self.browser and self.person is not None and key is not None and key != self.person:    # another candidate: nothing of the last one stays on screen
-            print(f"step {step['id']}: another candidate than the last step, clearing the desk", flush=True)
-            self.clear(True)
-        if key is not None:                                    # a follow-up that names nobody carries on with the same screen and the same person
-            self.person = key
+            if step["kind"] == "clear":
+                return self.finish(step, {"status": "done", "text": "The desk was cleared: the browser was quit and opened fresh."})
+        step = {**step, "trail": self.trail.text()}
         deadline = time.time() + step["maxSeconds"]
         while True:
             result, scrub = self.run_live(step)
@@ -806,6 +848,12 @@ class Agent:
             print(f"step {step['id']}: the model asked for more ({ask[:40]!r}): {'refused: ' + reply[:60] if reply else 'sent'}; {more.left} request(s) left", flush=True)
             self.post(f"/agent/steps/{step['id']}/events", {"text": f"asked for more of the candidate's text: {ask[:40]}"})
             step = {**step, "maxSeconds": remaining, **more.fields(reply)}
+        if result["status"] != "stopped":
+            self.trail.add(step["instruction"], result["status"], scrub(result.get("text", "")), result.get("lastActions"), [scrub(d) for d in result.get("deferred") or []], [scrub(w) for w in result.get("warnings") or []])
+        if self.more:
+            result = with_missing(result, self.more.missing)
+        if result.get("status") == "done" and not str(result.get("text") or "").strip() and step.get("context"):
+            result = {**result, "text": "Finished, but the model did not say which fields it filled in or left out. Check the form."}
         self.finish(step, result, scrub)
 
     def run_live(self, step):
@@ -895,6 +943,7 @@ class Agent:
         threading.Thread(target=self.clear, args=(bool(now),), daemon=True).start()
 
     def clear(self, open_browser):
+        self.trail = Trail()                                   # a fresh screen: nothing of the steps before it applies
         with self.desk:
             clear_desk(self.browser, open_browser)
 

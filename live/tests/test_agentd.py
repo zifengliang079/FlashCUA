@@ -421,7 +421,9 @@ class MoreText(unittest.TestCase):
 
     def test_an_unknown_name_a_missing_part_and_everything_get_no_text_but_use_a_request(self):
         more = agentd.More({"education": "BSc"})
-        self.assertIn("More on request: education", more.ask("everything"))
+        reply = more.ask("everything")
+        self.assertIn("leave that field out", reply)
+        self.assertIn("education", reply)
         self.assertIn("no part 2 of education", more.ask("education, part 2"))
         self.assertEqual(more.left, 1)
         self.assertEqual(more.got, [])
@@ -431,6 +433,29 @@ class MoreText(unittest.TestCase):
         self.assertEqual((more.ask("a"), more.ask("b")), ("", ""))
         self.assertEqual(more.ask("c"), agentd.NO_MORE)
         self.assertEqual(len(more.got), 2)
+
+    def test_a_stalled_run_has_no_result_even_if_a_done_was_quoted_in_its_thinking(self):
+        result = agentd.outcome("done", "need: skills", False, acted=2, last=["asked the user"], stalled=True)
+        self.assertEqual(result["status"], "needs_human")
+        self.assertIn("stuck: no new action", result["text"])
+        self.assertIsNone(agentd.need_of(result))
+
+    def test_a_form_task_is_told_to_say_what_it_filled_and_what_it_left_out(self):
+        facts = {"instruction": "Fill the form at https://jobs.ashbyhq.com/x", "context": {"name": "Jane"}}
+        text = agentd.build_instruction(facts, guide=False, device=False)
+        self.assertIn("never wait for a reply", text)
+        self.assertIn("All fields filled in.", text)
+        self.assertIn("NEEDS HUMAN: <field>: <why>", text)
+        self.assertNotIn("never wait for a reply", agentd.build_instruction({"instruction": "Open the news"}, guide=False, device=False))
+        self.assertNotIn("never wait for a reply", agentd.build_instruction({**facts, "instruction": "Find jobs for them"}, guide=False, device=False))
+        kind, said = agentd.parse_end(['«done!"Filled in: name, email. | NEEDS HUMAN: preferred pronouns: not on file; cover letter: none"»'])
+        result = agentd.outcome(kind, said, False)
+        self.assertEqual((result["status"], result["deferred"]), ("needs_human", ["preferred pronouns: not on file", "cover letter: none"]))
+
+    def test_a_done_with_no_words_in_a_candidate_step_says_so(self):
+        a, step, prompts, finished = AskForMore().agent([{"status": "done", "text": ""}], None)
+        a.run_step({**step, "context": {"name": "Jane"}})
+        self.assertIn("did not say which fields", finished[0][1]["text"])
 
     def test_only_done_with_need_is_a_request(self):
         self.assertEqual(agentd.need_of({"status": "done", "text": 'need: experience 2'}), "experience 2")
@@ -486,6 +511,22 @@ class AskForMore(unittest.TestCase):
         self.assertIn(agentd.NO_MORE, prompts[2])
         self.assertNotIn("More on request", prompts[2])
         self.assertEqual(finished[0][1]["text"], "Done without.")
+
+    def test_a_field_with_nothing_on_file_is_reported_as_left_empty_whatever_the_model_says_last(self):
+        more = agentd.More({"education": "BSc UT"})
+        a, step, prompts, finished = self.agent([{"status": "done", "text": "need: preferred pronouns"}, {"status": "done", "text": "preferred pronouns"}], more)
+        a.run_step(step)
+        result = finished[0][1]
+        self.assertEqual(result["status"], "needs_human")
+        self.assertEqual(result["deferred"], ["preferred pronouns: not on file for this candidate"])
+        self.assertEqual(result["text"], "preferred pronouns | NEEDS HUMAN: preferred pronouns: not on file for this candidate")
+        self.assertIn("Nothing called 'preferred pronouns' is on file", prompts[1])
+
+    def test_with_missing_leaves_a_failed_or_complete_result_alone(self):
+        self.assertEqual(agentd.with_missing({"status": "failed", "text": "x"}, ["pronouns"]), {"status": "failed", "text": "x"})
+        self.assertEqual(agentd.with_missing({"status": "done", "text": "ok"}, []), {"status": "done", "text": "ok"})
+        both = agentd.with_missing({"status": "needs_human", "text": "a | NEEDS HUMAN: captcha", "deferred": ["captcha"]}, ["pronouns", "pronouns"])
+        self.assertEqual(both["deferred"], ["captcha", "pronouns: not on file for this candidate"])
 
     def test_a_step_without_candidate_text_never_loops(self):
         a, step, prompts, finished = self.agent([{"status": "done", "text": "need: education"}], None)
@@ -553,3 +594,88 @@ class Circling(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DeskClearing(unittest.TestCase):
+    """run_step clears the desk only when an admin says so; a step that was left blocked leaves its page for the next one."""
+    def agent(self):
+        a = agentd.Agent(FakeApi(), Path("live"), "1280x736", browser="Google Chrome")
+        cleared, finished = [], []
+        a.with_candidate = lambda st: (st, None)                  # type: ignore[method-assign]
+        a.clear = lambda open_browser: cleared.append(open_browser)     # type: ignore[method-assign]
+        a.run_live = lambda st: ({"status": "done", "text": "ok"}, lambda t: t)    # type: ignore[method-assign]
+        a.finish = lambda st, res, scrub=None: finished.append(res)    # type: ignore[method-assign]
+        return a, cleared, finished
+
+    def step(self, **kw):
+        return {"id": "s1", "kind": "task", "instruction": "Fill the form", "maxSeconds": 300, "key": "k", "relay": "r", **kw}
+
+    def test_a_step_after_one_that_needed_a_person_keeps_the_screen(self):
+        a, cleared, finished = self.agent()
+        a.finish = lambda st, res, scrub=None: finished.append(res)     # type: ignore[method-assign]
+        a.run_step(self.step(previous="stuck on the form"))
+        a.run_step(self.step(candidateKey="2"))
+        self.assertEqual(cleared, [])
+
+    def test_a_step_that_asks_for_a_clear_desk_gets_one_first(self):
+        a, cleared, finished = self.agent()
+        a.run_step(self.step(clear=True))
+        self.assertEqual(cleared, [True])
+        self.assertEqual(finished[0]["text"], "ok")
+
+    def test_a_clear_step_clears_the_desk_and_does_not_start_the_model(self):
+        a, cleared, finished = self.agent()
+        a.run_live = lambda st: self.fail("Live must not run")    # type: ignore[method-assign]
+        a.run_step(self.step(kind="clear"))
+        self.assertEqual(cleared, [True])
+        self.assertEqual(finished[0]["status"], "done")
+
+
+class TrailOfSteps(unittest.TestCase):
+    def trail(self):
+        t = agentd.Trail()
+        t.add("task A", "done", "Opened the page. Then more words.", ["a1"], warnings=["Google blocked"])    # becomes 4 steps ago
+        t.add("task B", "done", "Typed the name.", ["b1"])
+        t.add("task C", "needs_human", "stuck on the captcha", ["c1", "c2"], deferred=["solve the captcha"])
+        t.add("task D", "done", "Submitted. Confirmation 42.", ["d1", "d2", "d3", "d4"])
+        return t
+
+    def test_each_part_of_a_step_lives_its_own_number_of_steps(self):
+        lines = self.trail().text().split("\n")
+        self.assertEqual(len(lines), 4)
+        self.assertEqual(lines[0], "1 step ago - task 'task D', done: Submitted. Confirmation 42. [last actions: d2; d3; d4]")
+        self.assertEqual(lines[1], "2 steps ago - task 'task C', needs_human: stuck on the captcha [needs a person: solve the captcha]")      # actions gone after 1
+        self.assertEqual(lines[2], "3 steps ago - done: Typed the name.")                                      # task and result gone after 2
+        self.assertEqual(lines[3], "4 steps ago - done: Opened the page.")                                     # only the status and the one line are left; flags went after 3
+
+    def test_the_fifth_step_is_forgotten_and_dropped_parts_leave_memory(self):
+        t = self.trail()
+        t.add("task E", "done", "Next.")
+        self.assertEqual(len(t.steps), 4)
+        self.assertNotIn("task A", t.text())
+        self.assertNotIn("a1", json.dumps(t.steps))
+        self.assertEqual(set(t.steps[3]), {"status", "outcome"})
+
+    def test_a_long_result_is_capped_and_a_step_without_text_is_just_its_status(self):
+        t = agentd.Trail()
+        t.add("t", "failed", "x" * 5000)
+        self.assertLessEqual(len(t.steps[0]["result"]), agentd.TRAIL_RESULT)
+        t.add("t", "stopped", "")
+        self.assertTrue(t.text().split("\n")[0].endswith("stopped"))
+
+    def test_the_next_step_is_given_the_trail_and_a_clear_desk_forgets_it(self):
+        a = agentd.Agent(FakeApi(), Path("live"), "1280x736", browser="Google Chrome")
+        seen = []
+        a.with_candidate = lambda st: (st, None)                  # type: ignore[method-assign]
+        a.run_live = lambda st: (seen.append(st["trail"]) or {"status": "done", "text": "filled the form"}, lambda t: t)    # type: ignore[method-assign]
+        a.finish = lambda *args, **kw: None                       # type: ignore[method-assign]
+        step = {"id": "s1", "kind": "task", "instruction": "Open the job page", "maxSeconds": 300, "key": "k", "relay": "r"}
+        a.run_step(step)
+        a.run_step({**step, "instruction": "Fill the form"})
+        self.assertEqual(seen[0], "")
+        self.assertIn("Open the job page", seen[1])
+        self.assertIn("1 step ago", agentd.build_instruction({**step, "trail": seen[1]}, guide=False, device=False))
+        self.assertNotIn("Steps before", agentd.build_instruction(step, guide=False, device=False))
+        with mock.patch.object(agentd, "clear_desk"):             # (the real one quits the browser)
+            a.clear(True)
+        self.assertEqual(a.trail.text(), "")
