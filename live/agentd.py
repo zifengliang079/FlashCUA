@@ -40,7 +40,8 @@ HEARTBEAT_SECONDS, EVENT_SECONDS = 15, 5
 ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel looks for the server
 IDLE_LOG_SECONDS = 60                                  # while waiting for work, say so this often (shows the claim loop is alive)
 LAST_STEP = Path.home() / "live" / "last_step.json"    # the step that last ended needing a person, for a rerun from the panel
-ACTION_CLIP = 300                                      # an action line kept for the report (the "Last: ..." in Slack) is cut at this many characters
+ACTION_CLIP = 800                                      # what the model said in one turn, kept for the report (the "Last: ..." in Slack), is cut at this many characters
+REPORT_CHARS = 20000                                   # the text of a finished step sent to the backend (which posts it to Slack in as many messages as it needs)
 
 
 def clip(text, limit):
@@ -48,12 +49,15 @@ def clip(text, limit):
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
+LOOP_TURNS, LOOP_PAIRS, LOOP_SIMILAR = 10, 7, 0.5       # the last 10 turns: when 7 of the 9 neighbouring pairs share half their words, the model is going round in circles
+CHALLENGE_TURNS = 5                                    # ... or when this many of them talk about a human check (CAPTCHA) it cannot pass
+CHALLENGE = re.compile(r"captcha|not a robot|human verification|verify (?:that )?you(?:'re| are) (?:a )?human|security check", re.I)
 STALL_SECONDS = 90                                     # after the first action, this long without a new one counts as stuck
 STUCK_ACTIONS = 3                                      # a run that ends without a result after this many actions is stuck, not a plain failure
 HISTORY_LIMIT = 1500                                   # characters of the previous attempt given to a rerun
 CANDIDATE_DIR = Path.home() / "live" / "candidate"     # a candidate's resume file, for the length of one step
 CANDIDATE = re.compile(r"\bcandidate[:=]\s*([\w.@-]+)", re.I)   # an explicit reference in the Slack text: candidate:c_123
-FACTS_CHARS, RESUME_CHARS, RESUME_BYTES = 4000, 6000, 10_000_000
+FACTS_CHARS, RESUME_CHARS, FILE_BYTES = 4000, 6000, 10_000_000
 TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS)\s*:\s*", re.I)
 REASONS = [("captcha", ("captcha", "not a robot", "robot")), ("login", ("log in", "login", "sign in", "password", "2fa", "two-factor", "verification code")),
            ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus"))]
@@ -92,30 +96,67 @@ class Backend:
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r).get("result") or {}
 
+    def download(self, path, limit, timeout=30):
+        """The bytes at a path under the backend (a file link from /agent/candidate), at most limit of them, sent with the agent's key."""
+        req = urllib.request.Request(self.url + path, headers={"Authorization": "Bearer " + self.key})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            return r.read(limit)
+
 
 def parse_end(lines):
-    """('done'|'fail'|None, text) from the last done!"..."/fail!"..." the model said (also without the quotes, inside « »)."""
-    found = None                                           # (line number, position in it, match): the last one in the output wins
-    for n, line in enumerate(lines):
-        for pattern in (END, END_BARE):
-            for m in pattern.finditer(line):
-                if found is None or (n, m.start()) >= found[:2]:
-                    found = (n, m.start(), m)
+    """('done'|'fail'|None, text) from the last done!"..."/fail!"..." the model said (also without the quotes, inside « »). The answer may run over several lines."""
+    whole = "\n".join(lines)
+    found = None                                           # the last one in the output wins
+    for pattern in (END, END_BARE):
+        for m in pattern.finditer(whole):
+            if found is None or m.start() >= found.start():
+                found = m
     if not found:
         return None, ""
-    m = found[2]
-    if m.re is END_BARE:
-        return m.group(1), m.group(2).strip()
+    if found.re is END_BARE:
+        return found.group(1), found.group(2).strip()
     try:
-        text = json.loads('"' + m.group(2) + '"')
+        text = json.loads('"' + found.group(2) + '"', strict=False)
     except ValueError:
-        text = m.group(2)
-    return m.group(1), text
+        text = found.group(2)
+    return found.group(1), text
 
 
 def why(exc):
     """What went wrong, short: the HTTP status for an answer the backend refused (404 route missing, 401 key, 500 server), else the error type."""
     return f"HTTP {exc.code}" if isinstance(exc, urllib.error.HTTPError) else type(exc).__name__
+
+
+def thought(lines):
+    """What the model said in one turn, as one line: its <think> text when it has one, else the text itself (the JSON of the action is left out)."""
+    text = " ".join(l.strip() for l in lines if l.strip())
+    m = re.search(r"<think>(.*?)</think>", text, re.S) or re.match(r"<think>(.*)", text, re.S)
+    return re.sub(r"\s+", " ", m.group(1) if m else text).strip()
+
+
+def last_turns(lines, n=5):
+    """The last n turns of the model, each as the whole of what it said (a turn starts at an action line and runs to the next one), not only its first line."""
+    turns = []
+    for line in lines:
+        m = ACTION.match(line)
+        if m:
+            turns.append([m.group(1)])
+        elif turns:
+            turns[-1].append(line)
+    return [clip(thought(t), ACTION_CLIP) for t in turns[-n:]]
+
+
+def circling(lines):
+    """None, or why the run is going nowhere: "captcha" when its last turns keep talking about a human check, "loop" when they say the same thing again and again.
+    A run that does this spends its whole time limit (run 21: 206 clicks on one challenge), so it is ended early and a person is asked."""
+    turns = last_turns(lines, LOOP_TURNS)
+    if len(turns) < LOOP_TURNS:
+        return None
+    if sum(bool(CHALLENGE.search(t)) for t in turns) >= CHALLENGE_TURNS:
+        return "captcha"
+    words = [set(re.findall(r"\w+", t.lower())) for t in turns]
+    same = sum(len(a & b) / max(1, len(a | b)) >= LOOP_SIMILAR for a, b in zip(words, words[1:]))
+    return "loop" if same >= LOOP_PAIRS else None
 
 
 def tail_of(lines, n=4, limit=400):
@@ -218,7 +259,7 @@ def reason_of(text):
     return next((name for name, words in REASONS if any(w in low for w in words)), "other")
 
 
-def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False):
+def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, blocked=None):
     """What is reported for a finished step: status and text, and for a step that needs a person or has warnings, the details that go with them."""
     text, deferred, warnings = split_tails(text)
     if stopped:
@@ -228,6 +269,10 @@ def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False):
     elif kind == "fail":
         human = text.lower().startswith("human:")
         status, text = ("needs_human", text[6:].strip() or text) if human else ("failed", text)
+    elif blocked:                                          # ended early by circling(): the same thing again and again, or a human check it cannot pass
+        status = "needs_human"
+        text = (f"a human check (CAPTCHA) keeps coming up and could not be passed, after {acted} actions." if blocked == "captcha"
+                else f"stuck: repeating the same attempts, after {acted} actions.") + (f" Last: {last[-1]}" if last else "")
     elif stalled or acted >= STUCK_ACTIONS:
         status = "needs_human"
         text = f"stuck: no new action for {STALL_SECONDS} s after {acted} actions." if stalled else f"stuck: ended without a result after {acted} actions (time limit, or the connection was lost)."
@@ -251,37 +296,43 @@ GUIDE_DEFER = (' Do not stop for one item that needs a person when the rest does
 carry on with the rest and finish with done!"<what you did> | NEEDS HUMAN: <item>; <item>".')
 
 
-def candidate_ref(step):
-    """What names the candidate: the step's own field (the backend sets it from the Slack mention), else an explicit candidate:<id> in the text."""
-    ref = step.get("candidate")
-    if isinstance(ref, dict):
-        ref = ref.get("id") or ref.get("name")
-    found = CANDIDATE.search(step["instruction"])
-    return str(ref) if ref else found.group(1) if found else None
+def candidate_refs(step):
+    """Every candidate the step names, once each, in order: the step's own field (the backend sets it from the Slack mention; one, or a list) and any candidate:<id> in the text."""
+    named = step.get("candidate")
+    named = named if isinstance(named, list) else [named]
+    refs = [str(r.get("id") or r.get("name")) if isinstance(r, dict) else str(r) for r in named if r]
+    return list(dict.fromkeys(refs + CANDIDATE.findall(step["instruction"])))
 
 
-def candidate_facts(profile):
-    """The candidate's profile as short facts for the model: scalars as they are, lists and records compact, whole thing capped."""
+def candidate_facts(profile, limit=FACTS_CHARS):
+    """The candidate's profile as short facts for the model: scalars as they are, lists and records compact, whole thing capped at limit characters."""
     facts = {}
     for key, value in profile.items():
         if value in (None, "", [], {}):
             continue
         text = value if isinstance(value, str) else json.dumps(value, ensure_ascii=False, separators=(",", ":"))
         facts[key] = text[:800]
-    while len(json.dumps(facts, ensure_ascii=False)) > FACTS_CHARS and facts:
+    while len(json.dumps(facts, ensure_ascii=False)) > limit and facts:
         facts.popitem()                                    # the profile's last fields go first
     return facts
 
 
-def save_resume(url, folder, filename):
-    """The resume file where a file dialog can pick it (https only: a file:// link must never be read); None when it cannot be fetched."""
-    if not str(url).startswith("https://"):
+def save_file(url, folder, filename, backend=None):
+    """A candidate's file (resume, cover letter) where a file dialog can pick it. url is a path under the backend (/agent/files/...: fetched with the
+    agent's key) or an https:// link (a file:// link must never be read); None when it cannot be fetched or is too big."""
+    url = str(url)
+    if url.startswith("/") and backend is not None:
+        fetch = lambda: backend.download(url, FILE_BYTES + 1)
+    elif url.startswith("https://"):
+        def fetch():
+            with urllib.request.urlopen(url, timeout=30) as r:
+                return r.read(FILE_BYTES + 1)
+    else:
         return None
     name = re.sub(r"[^\w.-]", "_", filename or "resume.pdf")[:80] or "resume.pdf"
     try:
-        with urllib.request.urlopen(url, timeout=30) as r:
-            data = r.read(RESUME_BYTES + 1)
-        if len(data) > RESUME_BYTES:
+        data = fetch()
+        if len(data) > FILE_BYTES:
             return None
         folder.mkdir(parents=True, exist_ok=True, mode=0o700)
         dest = folder / name
@@ -293,18 +344,68 @@ def save_resume(url, folder, filename):
         return None
 
 
+save_resume = save_file
+
+
+JOB_SEARCH = re.compile(r"\b(jobs?|roles?|positions?|openings?|vacanc\w+|hiring|work for)\b", re.I)    # a task that looks for jobs gets the report format below
+REPORT = ("Report it like this: say done! with, for each candidate, their name on a line, then the conditions you searched by, then one line per job you found: "
+          "title, company, location, the link, then 'Match:' (how it meets their conditions: role, level, skills, years, place) and 'Gap:' (what it does not meet, or none). "
+          "Separate the lines with \\n. A candidate with no jobs found gets a line saying so and which conditions you tried. Never invent a job: report only what you saw on a page.")
+
+
+def search_text(label, brief):
+    """One candidate's search conditions as a sentence the model can search by (what the backend wrote down from the profile, nothing added)."""
+    parts = []
+    def add(text, value):
+        if value:
+            parts.append(f"{text}: {', '.join(map(str, value)) if isinstance(value, list) else value}")
+    add("roles", brief.get("roles"))
+    add("level", brief.get("seniority"))
+    add("employment", brief.get("employmentType"))
+    add("places", brief.get("locations"))
+    add("home", brief.get("homeLocation"))
+    add("work arrangement", brief.get("workArrangement"))
+    add("willing to relocate", brief.get("willingToRelocate"))
+    add("skills", brief.get("skills"))
+    if brief.get("yearsOfExperience"):
+        parts.append(f"about {brief['yearsOfExperience']} years of experience")
+    add("skip these companies", brief.get("excludeCompanies"))
+    add("needs visa sponsorship", brief.get("needsSponsorship"))
+    add("work authorized in the US", brief.get("workAuthorized"))
+    add("desired salary from", brief.get("desiredSalaryMin"))
+    return f"Search conditions for {label}: " + "; ".join(parts) + "." if parts else ""
+
+
 def build_instruction(step, guide=True, device=True, browser=None):
     """The words given to the model: the task, then the facts it may use, the sources it may try, how to ask for a person, and for a rerun what the last attempt did."""
     parts = [step["instruction"]]
     if device:
         parts.append(DEVICE + (f" {browser} is already open in a fresh window." if browser else ""))
+    names = step.get("candidates") or []
+    if len(names) > 1:
+        parts.append(f"The facts and resumes below are of {len(names)} candidates, each labelled with a name: {', '.join(names)}. "
+                     "Do the task for each of them, and use only a candidate's own facts and resume for that candidate.")
     if step.get("context"):
         facts = step["context"]
         parts.append("Facts you may use (use nothing else to fill anything in): " + (", ".join(f"{k}: {v}" for k, v in facts.items()) if isinstance(facts, dict) else str(facts)))
     if step.get("resume"):
-        parts.append("The candidate's resume, for anything the facts do not cover: " + str(step["resume"])[:RESUME_CHARS])
-    if step.get("resumeFile"):
+        parts.append(("The candidates' resumes" if len(names) > 1 else "The candidate's resume") + ", for anything the facts do not cover: "
+                     + str(step["resume"])[:RESUME_CHARS + 200 * len(names)])
+    if step.get("coverLetters"):
+        parts.append("Cover letters already written (each for one application; reuse one only where it fits the job): " + str(step["coverLetters"]))
+    files = step.get("files") or []
+    if files:
+        lines = []
+        for f in files:
+            what = [f"resume {f['resume']}" if f.get("resume") else "", f"cover letter {f['coverLetter']}" + (f" (written for {f['coverLetterFor']})" if f.get("coverLetterFor") else "") if f.get("coverLetter") else ""]
+            lines.append(f"{f['label']}: {', '.join(w for w in what if w)}")
+        parts.append("Files on this Mac. To upload one, in the file dialog press Cmd+Shift+G, type its path and press Return. " + "; ".join(lines) + ".")
+    elif step.get("resumeFile"):
         parts.append(f"The resume file is at {step['resumeFile']}. To upload it, in the file dialog press Cmd+Shift+G, type this path and press Return.")
+    for label, brief in (step.get("searches") or {}).items():
+        parts.append(search_text(label, brief))
+    if step.get("searches") and JOB_SEARCH.search(step["instruction"]):
+        parts.append("Search for jobs by each candidate's conditions, and keep to them. " + REPORT)
     if step.get("sources"):
         parts.append("Sources you may use: " + ", ".join(map(str, step["sources"])) + ".")
     if guide:
@@ -394,6 +495,8 @@ class Agent:
         self.session = UNSEEN                                  # a session is the life of one model server: (relay, key) while it is ready, None while it is not
         self.desk = threading.Lock()                           # clearing the desk takes seconds; a step waits for it rather than racing it
         self.step_id, self.proc, self.stopped = None, None, False
+        self.person = None                                     # the candidate of the last step: the next candidate gets a clean screen
+        self.dirty = False                                     # the last step ended needing a person or failing: its page may still be on screen
         self.reachable = None                                  # None until the first heartbeat; then whether the backend answered
 
     def heartbeats(self):
@@ -424,31 +527,80 @@ class Agent:
             time.sleep(HEARTBEAT_SECONDS)
 
     def with_candidate(self, step):
-        """(the step with the candidate's profile and resume added, None); or (the step, the result that ends it now) when the candidate cannot be fetched,
-        is not found or is ambiguous. Nothing is fetched when the step names no candidate or the backend already sent the facts."""
-        ref = candidate_ref(step)
-        if not ref or step.get("context"):
+        """(the step with the candidates' profiles and resumes added, None); or (the step, the result that ends it now) when a candidate cannot be fetched,
+        is not found or is ambiguous (nothing runs with only some of the people asked for). Nothing is fetched when the step names no candidate or the
+        backend already sent the facts. Several candidates share the model's room: each gets its part of the facts and of the resume text."""
+        refs = candidate_refs(step)
+        if not refs or step.get("context"):
             return step, None
-        try:
-            found = self.api.call("/agent/candidate", {"name": self.api.name, "ref": ref, "stepId": step["id"]}, 30)
-        except (OSError, ValueError) as exc:
-            print(f"step {step['id']}: fetching the candidate failed:", why(exc), flush=True)
-            return step, {"status": "failed", "text": f"Could not fetch the candidate {ref!r} from the backend ({why(exc)})."}
-        profile = found.get("candidate") or {}
-        if found.get("found") == "many" or (found.get("found") != "none" and not profile and found.get("matches")):
-            options = "; ".join(f"{m.get('name', '?')} ({m.get('email') or m.get('id', '?')})" for m in (found.get("matches") or [])[:5])
-            return step, {"status": "needs_human", "reason": "candidate", "text": f"More than one candidate matches {ref!r}: {options}. Say which one."}
-        if not profile:
-            return step, {"status": "needs_human", "reason": "candidate", "text": f"No candidate matches {ref!r}. Give the candidate's id, full name or email."}
-        resume = found.get("resume") or {}
-        file = save_resume(resume["url"], CANDIDATE_DIR / re.sub(r"\W", "_", str(step["id"])), resume.get("filename")) if resume.get("url") else None
-        facts = candidate_facts(profile)
-        print(f"step {step['id']}: candidate {ref!r} found: {len(facts)} profile fields, resume {len(resume.get('text') or '')} characters, file {'saved' if file else 'not saved'}", flush=True)
-        return {**step, "context": facts, "resume": resume.get("text") or "", "resumeFile": str(file) if file else ""}, None
+        found, problems = [], []
+        for ref in refs:
+            try:
+                answer = self.api.call("/agent/candidate", {"name": self.api.name, "ref": ref, "stepId": step["id"]}, 30)
+            except (OSError, ValueError) as exc:
+                print(f"step {step['id']}: fetching the candidate failed:", why(exc), flush=True)
+                return step, {"status": "failed", "text": f"Could not fetch the candidate {ref!r} from the backend ({why(exc)})."}
+            profile = answer.get("candidate") or {}
+            if answer.get("found") == "many" or (answer.get("found") != "none" and not profile and answer.get("matches")):
+                options = "; ".join(f"{m.get('name', '?')} ({m.get('email') or m.get('id', '?')})" for m in (answer.get("matches") or [])[:5])
+                problems.append(f"More than one candidate matches {ref!r}: {options}. Say which one.")
+            elif not profile:
+                problems.append(f"No candidate matches {ref!r}. Give the candidate's id, full name or email.")
+            else:
+                found.append((ref, profile, answer))
+        if problems:
+            return step, {"status": "needs_human", "reason": "candidate", "text": " ".join(problems)}
+        n = len(found)
+        facts_limit, resume_limit = (FACTS_CHARS, RESUME_CHARS) if n == 1 else (max(FACTS_CHARS // n, 800), max(RESUME_CHARS // n, 1500))
+        base = CANDIDATE_DIR / re.sub(r"\W", "_", str(step["id"]))
+        context, resumes, letters, searches, files, file, downloads = {}, [], [], {}, [], None, 0
+        for index, (ref, profile, answer) in enumerate(found):
+            resume, letter = answer.get("resume") or {}, answer.get("coverLetter") or {}
+            label = str(profile.get("name") or ref)
+            if label in context or label in searches:      # two people with one name: the id tells them apart
+                label = f"{label} ({profile.get('id') or ref})"
+            if answer.get("markdown"):                     # the profile as the Markdown the dashboard exports (contact details taken out), beside who they are
+                facts = {k: str(profile[k]) for k in ("name", "email") if profile.get(k)}
+                facts["profile"] = str(answer["markdown"])[:facts_limit]
+            else:
+                facts = candidate_facts(profile, facts_limit)
+            if answer.get("search"):
+                searches[label] = answer["search"]
+            text, letter_text = str(resume.get("text") or "")[:resume_limit], str(letter.get("text") or "")[:resume_limit // 2]
+            if n == 1:
+                context = facts
+            else:
+                context[label] = json.dumps(facts, ensure_ascii=False, separators=(",", ":"))
+            if text:
+                resumes.append(text if n == 1 else f"[{label}]\n{text}")
+            if letter_text:
+                letters.append(f"[{label}, written for {letter.get('for') or 'one application'}]\n{letter_text}")
+            folder = base if n == 1 else base / str(index + 1)
+            mine = {"label": label}
+            for kind, doc in (("resume", resume), ("coverLetter", letter)):
+                if doc.get("url") and doc.get("filename"):
+                    path = save_file(doc["url"], folder / kind, doc["filename"], self.api)
+                    if path:
+                        mine[kind] = str(path)
+                        downloads += 1
+            if letter.get("for"):
+                mine["coverLetterFor"] = letter["for"]
+            if len(mine) > 1:
+                files.append(mine)
+            if n == 1 and mine.get("resume"):
+                file = mine["resume"]
+        names = [] if n == 1 else list(context)
+        print(f"step {step['id']}: {n} candidate{'s' if n > 1 else ''} found: {sum(len(profile) for _, profile, _ in found)} profile fields, "
+              f"{len(searches)} search brief{'s' if len(searches) != 1 else ''}, {sum(len(r) for r in resumes)} characters of resume, {len(letters)} cover letter text{'s' if len(letters) != 1 else ''}, "
+              f"{downloads} file{'s' if downloads != 1 else ''} saved", flush=True)
+        key = ",".join(sorted(str(profile.get("id") or ref) for ref, profile, _ in found))
+        return {**step, "context": context, "resume": "\n\n".join(resumes), "resumeFile": file or "", "coverLetters": "\n\n".join(letters), "searches": searches,
+                "files": files, "candidates": names, "candidateKey": key}, None
 
     def finish(self, step, result, scrub=lambda t: t):
         """Report a finished step to the backend (and keep the panel's last-step file in step with it)."""
-        result = {k: ([scrub(i) for i in v] if isinstance(v, list) else scrub(v)[:4000] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
+        self.dirty = result["status"] in ("needs_human", "failed")
+        result = {k: ([scrub(i) for i in v] if isinstance(v, list) else scrub(v)[:REPORT_CHARS] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
         note_last_step(step, result)
         shutil.rmtree(CANDIDATE_DIR / re.sub(r"\W", "_", str(step["id"])), ignore_errors=True)       # the resume file does not outlive its step
         self.post(f"/agent/steps/{step['id']}/complete", result, retries=5)
@@ -461,11 +613,20 @@ class Agent:
         step, early = self.with_candidate(step)
         if early:
             return self.finish(step, early)
+        if self.browser and self.dirty:                        # a step that was left blocked must not leave its page for the next one
+            print(f"step {step['id']}: the last step did not finish, starting from a fresh window", flush=True)
+            self.clear(True)
+            self.dirty = False
+        key = step.get("candidateKey")
+        if self.browser and self.person is not None and key != self.person:    # another candidate: nothing of the last one stays on screen
+            print(f"step {step['id']}: another candidate than the last step, clearing the desk", flush=True)
+            self.clear(True)
+        self.person = key
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
         lines, last_post, proc = [], 0.0, None
-        recent, pulse = [], {"at": None, "stalled": False}      # the last actions; when the latest one came (None before the first) and whether it was too long ago
+        pulse = {"at": None, "stalled": False, "blocked": None}  # when the latest action came (None before the first), whether it was too long ago, and whether circling() ended the run
         waited = time.time()
         with self.desk:                                        # the desk is ready before Live looks at it
             pass
@@ -504,7 +665,11 @@ class Agent:
                     actions += bool(m)
                     if m:
                         pulse["at"] = time.time()
-                        recent = (recent + [clip(m.group(1), ACTION_CLIP)])[-5:]
+                        if actions >= LOOP_TURNS and actions % 2 == 0 and not pulse["blocked"]:
+                            pulse["blocked"] = circling(lines)
+                            if pulse["blocked"]:
+                                print(f"step {step['id']}: the model is going nowhere ({pulse['blocked']}) after {actions} actions, ending it", flush=True)
+                                proc.terminate()
                     if m and time.time() - last_post >= EVENT_SECONDS and not END.search(line) and not END_BARE.search(line):
                         last_post = time.time()
                         self.post(f"/agent/steps/{step['id']}/events", {"text": m.group(1)[:300]})
@@ -517,7 +682,7 @@ class Agent:
                   f"result {kind or 'none'}{', stop was requested' if self.stopped else ''}", flush=True)
             if actions and not kind and not self.stopped:
                 print(f"step {step['id']}: the model acted but never finished; if nothing happened on screen, check Live's permissions line above", flush=True)
-            result = outcome(*parse_end(lines), self.stopped, tail_of(lines), actions, recent, pulse["stalled"])
+            result = outcome(*parse_end(lines), self.stopped, tail_of(lines), actions, last_turns(lines), pulse["stalled"], pulse["blocked"])
             if result["status"] == "failed":
                 print(f"step {step['id']} output (exit {proc.returncode}):", *lines[-8:], sep="\n  ", flush=True)
         except Exception as exc:                               # whatever it is, report the step and keep the agent alive
