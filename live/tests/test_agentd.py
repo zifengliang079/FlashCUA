@@ -259,6 +259,21 @@ class Candidate(unittest.TestCase):
         self.assertLessEqual(len(json.dumps(big)), agentd.CHEAT_CHARS)
         self.assertTrue(all(len(v) <= agentd.CHEAT_LINE for v in big.values()))
 
+    def test_eeo_answers_are_facts_and_pronouns_follow_only_from_the_gender_given(self):
+        md = "## Voluntary Self-Identification (EEO)\n\n- **Gender:** I don't wish to answer\n- **Veteran status:** No\n"
+        self.assertEqual(agentd.eeo_facts(md), {"gender": "I don't wish to answer", "veteran status": "No", "preferred pronouns": "declined"})
+        self.assertEqual(agentd.eeo_facts("- **Gender:** Female")["preferred pronouns"], "she/her")
+        self.assertEqual(agentd.eeo_facts("- **Gender:** Male")["preferred pronouns"], "he/him")
+        self.assertNotIn("preferred pronouns", agentd.eeo_facts("- **Gender:** Non-binary"))     # nothing to go by: reported as empty, not guessed
+        self.assertEqual(agentd.eeo_facts(None), {})
+        sheet = agentd.cheat_sheet({"name": "Ana"}, None, eeo=agentd.eeo_facts(md))
+        self.assertEqual(sheet["preferred pronouns"], "declined")
+
+    def test_a_form_asks_for_optional_fields_left_empty_to_be_named(self):
+        text = agentd.build_instruction({"instruction": "Fill the form", "context": {"name": "Ana"}})
+        self.assertIn("| OPTIONAL: <label> [<kind>]", text)
+        self.assertIn('pick "Prefer not to say"', text)
+
     def test_a_form_on_a_job_board_is_not_a_job_search(self):
         for text in ("Navigate to https://jobs.ashbyhq.com/candidhealth/23e8 and then fill the form of this application but do not submit",
                      "Open jobs.lever.co/acme/123 and apply", "Fill in the job application form"):
@@ -450,12 +465,36 @@ class MoreText(unittest.TestCase):
         text = agentd.build_instruction({"instruction": "Fill the form", "context": {"name": "Jane"}, "moreIndex": "More on request: education.", "moreGot": "x"}, guide=False, device=False)
         self.assertNotIn("answer", text.lower())
 
+    def test_the_fields_left_empty_are_reported_with_required_or_optional_and_their_kind(self):
+        said = 'Filled in: name. | NEEDS HUMAN: Why us? [long text: max 500]; Phone type [select: mobile/home]; log in to the portal | OPTIONAL: Website [text]; Referral'
+        kind, text = agentd.parse_end(['done!"' + said + '"'])
+        result = agentd.outcome(kind, text, False)
+        self.assertEqual(result["status"], "needs_human")
+        self.assertEqual(result["fields"], [
+            {"label": "Why us?", "required": True, "kind": "long text", "detail": "max 500"},
+            {"label": "Phone type", "required": True, "kind": "select", "detail": "mobile/home"},
+            {"label": "Website", "required": False, "kind": "text"},
+            {"label": "Referral", "required": False}])
+        self.assertIn("log in to the portal", result["deferred"])            # something a person must do, not a form field: only in the plain list
+
+    def test_a_form_with_only_optional_fields_left_is_done_and_still_lists_them(self):
+        kind, text = agentd.parse_end(['done!"Filled in: name. | OPTIONAL: Website [text]"'])
+        result = agentd.outcome(kind, text, False)
+        self.assertEqual((result["status"], result["fields"]), ("done", [{"label": "Website", "required": False, "kind": "text"}]))
+        self.assertNotIn("deferred", result)
+        self.assertEqual(agentd.split_tails("a | OPTIONAL: x"), ("a", [], []))        # the old two-tail shape is unchanged
+
+    def test_fields_are_capped_and_scrubbed_before_they_are_reported(self):
+        many = agentd.form_fields([f"F{i} [text]" for i in range(60)], [])
+        self.assertEqual(len(many), agentd.FIELD_LIMIT)
+        self.assertEqual(agentd.scrubbed({"fields": [{"label": "key SECRET here"}]}, lambda t: t.replace("SECRET", "***")), {"fields": [{"label": "key *** here"}]})
+
     def test_a_form_task_is_told_to_say_what_it_filled_and_what_it_left_out(self):
         facts = {"instruction": "Fill the form at https://jobs.ashbyhq.com/x", "context": {"name": "Jane"}}
         text = agentd.build_instruction(facts, guide=False, device=False)
         self.assertIn("never wait for anyone", text)
         self.assertIn("All fields filled in.", text)
-        self.assertIn("NEEDS HUMAN: <field>: <why>", text)
+        self.assertIn("NEEDS HUMAN: <label> [<kind>: <options or limit>]", text)
         self.assertNotIn("never wait for anyone", agentd.build_instruction({"instruction": "Open the news"}, guide=False, device=False))
         self.assertNotIn("never wait for anyone", agentd.build_instruction({**facts, "instruction": "Find jobs for them"}, guide=False, device=False))
         kind, said = agentd.parse_end(['«done!"Filled in: name, email. | NEEDS HUMAN: preferred pronouns: not on file; cover letter: none"»'])
@@ -594,6 +633,20 @@ class Circling(unittest.TestCase):
                  "read the description of the product", "add the product to the cart", "open the cart page", "enter the postal code", "press the order button"]
         self.assertIsNone(self.circling(self.turns(steps)))
 
+    def test_waiting_with_noop_is_not_a_loop(self):
+        # run 46: four noops, a click, then six more noops looked "the same" and a model that was only waiting for the page was ended
+        lines = [f"{i}  {i} «noop!»" for i in range(1, 5)] + ["5  5 «click!824,157»"] + [f"{i}  {i} «noop!»" for i in range(6, 12)]
+        self.assertIsNone(self.circling(lines))
+
+    def test_waiting_turns_are_left_out_but_real_repeats_among_them_still_count(self):
+        clicks = [f"{i}  {i} <think>Clicking the top-middle tile changes its rotation so I will click it again</think>" for i in range(1, 11)]
+        mixed = [x for pair in zip(clicks, [f"{i + 100}  {i + 100} «noop!»" for i in range(10)]) for x in pair]
+        self.assertEqual(self.circling(mixed), "loop")
+
+    def test_only_waiting_for_a_very_long_time_is_a_loop(self):
+        self.assertIsNone(self.circling([f"{i}  {i} «noop!»" for i in range(1, agentd.NOOP_STALL)]))
+        self.assertEqual(self.circling([f"{i}  {i} «noop!»" for i in range(1, agentd.NOOP_STALL + 1)]), "loop")
+
     def test_outcome_for_a_run_ended_by_circling(self):
         o = agentd.outcome(None, "", False, acted=40, last=["rotate the tile"], blocked="captcha")
         self.assertEqual((o["status"], o["reason"]), ("needs_human", "captcha"))
@@ -639,6 +692,40 @@ class DeskClearing(unittest.TestCase):
         a.run_step(self.step(kind="clear"))
         self.assertEqual(cleared, [True])
         self.assertEqual(finished[0]["status"], "done")
+
+
+class SessionFromClaimedStep(unittest.TestCase):
+    """The first step of a new model-server session clears the desk before it starts, so the heartbeat thread does not clear it in the middle of the step."""
+    def agent(self, browser="Google Chrome"):
+        a = agentd.Agent(FakeApi(), Path("live"), "1280x736", browser=browser)
+        cleared = []
+        a.clear = lambda open_browser: cleared.append(open_browser)     # type: ignore[method-assign]
+        return a, cleared
+
+    def test_a_new_session_is_cleared_once_before_the_step(self):
+        a, cleared = self.agent()
+        a.enter_session({"relay": "r1", "key": "k1"})
+        a.track_session({"state": "ready", "relay": "r1", "key": "k1"})      # the heartbeat thread, a few seconds later: nothing left to do
+        self.assertEqual(cleared, [True])
+
+    def test_the_next_step_of_the_same_session_keeps_the_screen(self):
+        a, cleared = self.agent()
+        a.enter_session({"relay": "r1", "key": "k1"})
+        a.enter_session({"relay": "r1", "key": "k1"})
+        self.assertEqual(cleared, [True])
+
+    def test_a_new_key_is_a_new_session(self):
+        a, cleared = self.agent()
+        a.enter_session({"relay": "r1", "key": "k1"})
+        a.enter_session({"relay": "r1", "key": "k2"})
+        self.assertEqual(cleared, [True, True])
+
+    def test_nothing_is_cleared_without_a_browser_or_an_address(self):
+        a, cleared = self.agent(browser=None)
+        a.enter_session({"relay": "r1", "key": "k1"})
+        b, cleared_b = self.agent()
+        b.enter_session({"kind": "task"})
+        self.assertEqual((cleared, cleared_b), ([], []))
 
 
 class TrailOfSteps(unittest.TestCase):
@@ -689,3 +776,103 @@ class TrailOfSteps(unittest.TestCase):
         with mock.patch.object(agentd, "clear_desk"):             # (the real one quits the browser)
             a.clear(True)
         self.assertEqual(a.trail.text(), "")
+
+
+class FakeBoard:
+    """A clipboard that remembers what was put on it and whether it was cleared."""
+    def __init__(self, works=True):
+        self.text, self.history, self.cleared, self.works = "", [], 0, works
+
+    def set(self, text):
+        if self.works:
+            self.text = text
+            self.history.append(text)
+        return self.works
+
+    def clear(self):
+        self.text, self.cleared = "", self.cleared + 1
+
+
+LONG_A, LONG_B = "First long essay. " * 40, "Second long essay. " * 40
+
+
+class FillStep(unittest.TestCase):
+    """The step that types the answers an admin approved: short ones in the prompt, long ones from the clipboard, one at a time."""
+    answers = [{"label": "Notice", "kind": "text", "text": "2 weeks"}, {"label": "Why us?", "kind": "long text", "text": LONG_A}, {"label": "Project", "kind": "long text", "text": LONG_B}]
+
+    def agent(self, results, board=None):
+        a = agentd.Agent(FakeApi(), Path("live"), "1280x736")
+        a.board = board or FakeBoard()
+        prompts, finished, seen = [], [], []
+        step = {"id": "s1", "kind": "task", "instruction": "Continue the form", "maxSeconds": 300, "key": "k", "relay": "r", "answers": self.answers}
+        a.with_candidate = lambda st: (st, None)                  # type: ignore[method-assign]
+
+        def run_live(st):
+            prompts.append(agentd.build_instruction(st, guide=False, device=False))
+            seen.append(a.board.text)
+            return results.pop(0), lambda t: t
+        a.run_live = run_live                                     # type: ignore[method-assign]
+        a.finish = lambda st, res, scrub=None: finished.append(res)     # type: ignore[method-assign]
+        a.post = lambda *args, **kw: None                         # type: ignore[method-assign]
+        return a, step, prompts, finished, seen
+
+    def test_short_answers_are_in_the_prompt_and_the_long_ones_go_to_the_clipboard_one_at_a_time(self):
+        a, step, prompts, finished, seen = self.agent([{"status": "done", "text": "need: next paste"}, {"status": "done", "text": "All fields filled in."}])
+        a.run_step(step)
+        self.assertEqual(len(prompts), 2)
+        self.assertIn('Notice [text]: "2 weeks"', prompts[0])
+        self.assertNotIn("First long essay", prompts[0])                       # a long text is never in the prompt
+        self.assertIn('The text for the field "Why us?" is on the clipboard', prompts[0])
+        self.assertIn('need: next paste', prompts[0])                          # one more is still to come
+        self.assertEqual(seen[0], LONG_A)
+        self.assertIn('The text for the field "Project" is on the clipboard', prompts[1])
+        self.assertNotIn("2 weeks", prompts[1])                                # what was typed is not asked for again
+        self.assertNotIn("need: next paste", prompts[1])                       # the last one
+        self.assertEqual(seen[1], LONG_B)
+        self.assertEqual(finished, [{"status": "done", "text": "All fields filled in."}])
+
+    def test_the_clipboard_is_emptied_when_the_step_ends_and_when_it_breaks(self):
+        board = FakeBoard()
+        a, step, *_ = self.agent([{"status": "done", "text": "All fields filled in."}], board)
+        a.run_step(step)
+        self.assertEqual((board.text, board.cleared), ("", 1))
+        board2 = FakeBoard()
+        a2, step2, *_ = self.agent([], board2)                                  # run_live raises: no result to pop
+        with self.assertRaises(IndexError):
+            a2.run_step(step2)
+        self.assertEqual((board2.text, board2.cleared), ("", 1))
+
+    def test_a_long_text_the_model_never_got_to_is_reported_as_not_pasted(self):
+        a, step, prompts, finished, seen = self.agent([{"status": "done", "text": "Filled in."}])
+        a.run_step(step)
+        self.assertEqual(finished[0]["status"], "needs_human")
+        self.assertEqual(finished[0]["deferred"], ["Project: was not pasted"])
+
+    def test_a_clipboard_that_cannot_be_set_makes_the_long_text_a_typed_one(self):
+        a, step, prompts, finished, seen = self.agent([{"status": "done", "text": "All fields filled in."}], FakeBoard(works=False))
+        a.run_step(step)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("First long essay", prompts[0])                          # typed, so it is not lost
+        self.assertNotIn("is on the clipboard", prompts[0])
+
+    def test_clips_split_by_length_and_asking_for_the_next_paste_is_told_from_any_other_finish(self):
+        clips = agentd.Clips([{"label": "a", "text": "x"}, {"label": "b", "text": "y" * (agentd.CLIP_CHARS + 1)}, {"label": "c"}], FakeBoard())
+        self.assertEqual([c["label"] for c in clips.short], ["a"])
+        self.assertEqual([c["label"] for c in clips.queue], ["b"])
+        self.assertTrue(clips.take())
+        self.assertFalse(clips.take())
+        self.assertTrue(agentd.wants_next_paste({"status": "done", "text": 'need: next paste'}))
+        self.assertTrue(agentd.wants_next_paste({"status": "done", "text": "Need: Next"}))
+        self.assertFalse(agentd.wants_next_paste({"status": "done", "text": "need: education"}))
+        self.assertFalse(agentd.wants_next_paste({"status": "failed", "text": "need: next paste"}))
+
+    def test_the_real_clipboard_calls_pbcopy_with_the_text_and_never_raises(self):
+        with mock.patch.object(agentd.subprocess, "run", return_value=mock.Mock(returncode=0)) as run:
+            self.assertTrue(agentd.Clipboard().set("secret text"))
+            agentd.Clipboard().clear()
+        self.assertEqual(run.call_args_list[0].args[0], ["/usr/bin/pbcopy"])
+        self.assertEqual(run.call_args_list[0].kwargs["input"], b"secret text")
+        self.assertEqual(run.call_args_list[1].kwargs["input"], b"")
+        with mock.patch.object(agentd.subprocess, "run", side_effect=OSError):
+            self.assertFalse(agentd.Clipboard().set("x"))
+            agentd.Clipboard().clear()

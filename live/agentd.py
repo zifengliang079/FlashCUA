@@ -50,6 +50,7 @@ def clip(text, limit):
     return text if len(text) <= limit else text[:limit - 1].rstrip() + "…"
 
 
+NOOP_STALL = 120                                         # turns of nothing but noop! in a row (well over ten seconds of an unchanging screen) end the step
 LOOP_TURNS, LOOP_PAIRS, LOOP_SIMILAR = 10, 7, 0.5       # the last 10 turns: when 7 of the 9 neighbouring pairs share half their words, the model is going round in circles
 CHALLENGE_TURNS = 5                                    # ... or when this many of them talk about a human check (CAPTCHA) it cannot pass
 CHALLENGE = re.compile(r"captcha|not a robot|human verification|verify (?:that )?you(?:'re| are) (?:a )?human|security check", re.I)
@@ -63,7 +64,9 @@ CANDIDATE_DIR = Path.home() / "live" / "candidate"     # a candidate's resume fi
 CANDIDATE = re.compile(r"\bcandidate[:=]\s*([\w.@-]+)", re.I)   # an explicit reference in the Slack text: candidate:c_123
 FACTS_CHARS, RESUME_CHARS, FILE_BYTES = 4000, 6000, 10_000_000
 FULL_CONTEXT = os.environ.get("LIVE_CANDIDATE_FULL") == "1"            # give the model the whole profile, resume and cover letters (default: a short cheat sheet)
-TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS)\s*:\s*", re.I)
+TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS|OPTIONAL)\s*:\s*", re.I)
+FIELD = re.compile(r"^(?P<label>.+?)\s*\[(?P<kind>[A-Za-z ]{2,20}?)(?:\s*:\s*(?P<detail>[^\]]*))?\]\s*$")      # a form field the model left: "Pronouns [select: he/him, she/her]"
+FIELD_LIMIT, FIELD_LABEL, FIELD_DETAIL = 40, 150, 300
 REASONS = [("captcha", ("captcha", "not a robot", "robot")), ("login", ("log in", "login", "sign in", "password", "2fa", "two-factor", "verification code")),
            ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus"))]
 
@@ -151,10 +154,29 @@ def last_turns(lines, n=5):
     return [clip(thought(t), ACTION_CLIP) for t in turns[-n:]]
 
 
+def turn_texts(lines):
+    """Every turn of the model as the lines of what it said, uncut (last_turns cuts each to its thought)."""
+    turns = []
+    for line in lines:
+        m = ACTION.match(line)
+        if m:
+            turns.append([m.group(1)])
+        elif turns:
+            turns[-1].append(line)
+    return turns
+
+
 def circling(lines):
     """None, or why the run is going nowhere: "captcha" when its last turns keep talking about a human check, "loop" when they say the same thing again and again.
-    A run that does this spends its whole time limit (run 21: 206 clicks on one challenge), so it is ended early and a person is asked."""
-    turns = last_turns(lines, LOOP_TURNS)
+    A run that does this spends its whole time limit (run 21: 206 clicks on one challenge), so it is ended early and a person is asked.
+    A turn that only waits (noop!) is not repeating anything: the model answers noop! on purpose while a page loads (about ten of them a second), so waiting turns
+    are left out of the comparison. A model that does nothing but wait for NOOP_STALL turns in a row (a screen that never changes) is a loop as well."""
+    raw = turn_texts(lines)
+    waiting = ["noop!" in " ".join(t) for t in raw]
+    if len(raw) >= NOOP_STALL and all(waiting[-NOOP_STALL:]):
+        return "loop"
+    acting = [clip(thought(t), ACTION_CLIP) for t, w in zip(raw, waiting) if not w]
+    turns = acting[-LOOP_TURNS:]
     if len(turns) < LOOP_TURNS:
         return None
     if sum(bool(CHALLENGE.search(t)) for t in turns) >= CHALLENGE_TURNS:
@@ -249,13 +271,41 @@ def clear_desk(browser, open_browser):
         print("clearing the desk failed:", type(exc).__name__, flush=True)
 
 
-def split_tails(text):
-    """(text, deferred, warnings) from '<what was done> | NEEDS HUMAN: a; b | WARNINGS: c': the two tails the model may add to its last words."""
+def split_tails(text, optional=False):
+    """(text, deferred, warnings) from '<what was done> | NEEDS HUMAN: a; b | WARNINGS: c': the two tails the model may add to its last words.
+    With optional=True also the third, '| OPTIONAL: d; e' (optional form fields left empty), as a fourth item."""
     head, *rest = TAILS.split(text)
-    found = {"needs human": [], "warnings": []}
+    found = {"needs human": [], "warnings": [], "optional": []}
     for label, body in zip(rest[::2], rest[1::2]):
         found[label.lower()] += [item.strip() for item in body.split(";") if item.strip()]
+    if optional:
+        return head.strip(), found["needs human"], found["warnings"], found["optional"]
     return head.strip(), found["needs human"], found["warnings"]
+
+
+def form_fields(required, optional):
+    """The form fields the model left, as [{label, required, kind, detail}]: every OPTIONAL item, and a NEEDS HUMAN item that has its [kind: detail] (one without
+    it is something else a person must do: a login, a CAPTCHA). Capped, so one odd reply cannot flood the report."""
+    fields = []
+    for items, is_required in ((required, True), (optional, False)):
+        for item in items:
+            m = FIELD.match(item)
+            if not m and is_required:
+                continue
+            label, kind, detail = (m["label"], m["kind"].strip().lower(), (m["detail"] or "").strip()) if m else (item, "", "")
+            fields.append({"label": label.strip()[:FIELD_LABEL], "required": is_required, **({"kind": kind} if kind else {}), **({"detail": detail[:FIELD_DETAIL]} if detail else {})})
+    return fields[:FIELD_LIMIT]
+
+
+def scrubbed(value, scrub):
+    """value (a string, or a list or dict of them) with scrub applied to every string in it."""
+    if isinstance(value, str):
+        return scrub(value)
+    if isinstance(value, list):
+        return [scrubbed(v, scrub) for v in value]
+    if isinstance(value, dict):
+        return {k: scrubbed(v, scrub) for k, v in value.items()}
+    return value
 
 
 def reason_of(text):
@@ -268,7 +318,8 @@ def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, block
     """What is reported for a finished step: status and text, and for a step that needs a person or has warnings, the details that go with them."""
     if stalled:                                            # Live ends itself 1.5 s after a real done!: a run that sat idle for STALL_SECONDS never said one, even if its thinking quoted one
         kind, text = None, ""
-    text, deferred, warnings = split_tails(text)
+    text, deferred, warnings, optional = split_tails(text, optional=True)
+    fields = form_fields(deferred, optional) if kind == "done" else []
     if stopped:
         status, text = "stopped", "Stopped on request."
     elif kind == "done":
@@ -292,6 +343,8 @@ def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, block
         out |= {"reason": reason_of(text), "partial": bool(deferred), "deferred": deferred, "lastActions": list(last)}
     if warnings:
         out["warnings"] = warnings
+    if fields and status in ("needs_human", "done"):
+        out["fields"] = fields                                 # what the form still needs, required or not: the admin decides in Slack
     return out
 
 
@@ -300,8 +353,11 @@ Only when no way is left, or a person has to act (a login, 2FA, a payment, a CAP
 If something failed but another way worked, finish with done!"<the result> | WARNINGS: <what failed>; <what you used instead>".')
 DEVICE = ("This is a Mac: the shortcut key is cmd, never ctrl (cmd+l focuses the browser's address bar, cmd+t opens a tab, cmd+w closes it, "
           "cmd+a selects all, cmd+c and cmd+v copy and paste).")
-FORM_REPORT = ('No one is watching or replying while you work, so never wait for anyone: keep going on your own, fill in what the facts cover and leave the rest empty. '
-               'When you stop, say it in your last words: if every field is filled in, done!"All fields filled in." If any field is empty, done!"Filled in: <the fields>. | NEEDS HUMAN: <field>: <why>; <field>: <why>".')
+FORM_REPORT = ('No one is watching, so never wait for anyone: fill in what the facts cover and leave the rest empty. '
+               'A fact the candidate declined to give is still filled in: pick "Prefer not to say". \
+When you stop: if every field is filled in, done!"All fields filled in." Else \
+done!"Filled in: <the fields>. | NEEDS HUMAN: <label> [<kind>: <options or limit>]; ... | OPTIONAL: <label> [<kind>]; ..." \
+(required fields left empty after NEEDS HUMAN, optional ones after OPTIONAL, a tail with none left out).')
 GUIDE_DEFER = (' Do not stop for one item that needs a person when the rest does not depend on it: leave it out, never invent a value, do not submit a form that is missing a required value, \
 carry on with the rest and finish with done!"<what you did> | NEEDS HUMAN: <item>; <item>".')
 
@@ -330,7 +386,29 @@ def candidate_facts(profile, limit=FACTS_CHARS):
 CHEAT_LINE, CHEAT_CHARS = 200, 1400                       # one fact, and the whole cheat sheet: what a form usually asks for, not the profile
 
 
-def cheat_sheet(profile, brief=None, limit=CHEAT_CHARS):
+EEO_LABELS = {"gender": "gender", "race / ethnicity": "race / ethnicity", "veteran status": "veteran status", "disability status": "disability status"}
+DECLINED = re.compile(r"don'?t wish|do not wish|prefer not|decline|rather not", re.I)
+PRONOUNS = {"male": "he/him", "man": "he/him", "female": "she/her", "woman": "she/her"}
+
+
+def eeo_facts(markdown):
+    """{gender, race / ethnicity, veteran status, disability status, preferred pronouns} from the profile Markdown's '- **Gender:** ...' lines under its
+    Voluntary Self-Identification (EEO) heading; what is not there is left out. Pronouns come only from the candidate's own gender answer: a declined
+    answer says to pick the form's decline option, and one with no pronouns of its own (anything but male or female) gives none, so it is reported as empty."""
+    facts = {}
+    for label, value in re.findall(r"(?m)^\s*[-*]\s*\*\*([^*:]+?):?\*\*:?\s*(.+?)\s*$", str(markdown or "")):
+        key = EEO_LABELS.get(label.strip().lower())
+        if key and value.strip():
+            facts[key] = value.strip()
+    gender = facts.get("gender", "")
+    if DECLINED.search(gender):
+        facts["preferred pronouns"] = "declined"
+    elif PRONOUNS.get(gender.lower()):
+        facts["preferred pronouns"] = PRONOUNS[gender.lower()]
+    return facts
+
+
+def cheat_sheet(profile, brief=None, limit=CHEAT_CHARS, eeo=None):
     """The few facts a form usually asks for, as short key: value pairs (None for a fact that is not on file: never guessed). The profile text, the resume
     text and the cover letters stay on this Mac; the model gets only this, plus the resume file to upload."""
     brief = brief if isinstance(brief, dict) else {}
@@ -355,6 +433,7 @@ def cheat_sheet(profile, brief=None, limit=CHEAT_CHARS):
         "work arrangement": brief.get("workArrangement"), "willing to relocate": brief.get("willingToRelocate"),
         "needs visa sponsorship": brief.get("needsSponsorship"), "work authorized": brief.get("workAuthorized"),
         "desired salary from": brief.get("desiredSalaryMin"),
+        **(eeo or {}),
     }
     out = {}
     for key, value in facts.items():
@@ -464,15 +543,64 @@ class More:
         return {"moreIndex": self.index() if self.left > 0 else "", "moreGot": "\n\n".join(([note] if note else []) + self.got + [left])}
 
 
-def with_missing(result, missing):
+def with_missing(result, missing, why="not on file for this candidate"):
     """The result with the fields the model needed and the candidate has nothing on: a finished step becomes one that needs a person, and says which fields are empty."""
-    items = [f"{name}: not on file for this candidate" for name in dict.fromkeys(missing)]
+    items = [f"{name}: {why}" for name in dict.fromkeys(missing)]
     if not items or result.get("status") not in ("done", "needs_human"):
         return result
     deferred = [*result.get("deferred", []), *[i for i in items if i not in result.get("deferred", [])]]
     text = str(result.get("text") or "").strip()
     return {**result, "status": "needs_human", "reason": result.get("reason") or "other", "partial": True, "deferred": deferred,
             "text": (text + " | " if text else "") + "NEEDS HUMAN: " + "; ".join(items)}
+
+
+CLIP_CHARS = 500                                       # an answer longer than this is not typed by the model: it is pasted from the clipboard
+
+
+class Clipboard:
+    """The Mac's clipboard, for the long texts of a filled-in form: the model only pastes them. Never logged; emptied when the step is over."""
+
+    def set(self, text):
+        try:
+            return subprocess.run(["/usr/bin/pbcopy"], input=text.encode(), timeout=5, capture_output=True).returncode == 0
+        except (OSError, subprocess.SubprocessError):
+            return False
+
+    def clear(self):
+        try:
+            subprocess.run(["/usr/bin/pbcopy"], input=b"", timeout=5, capture_output=True)
+        except (OSError, subprocess.SubprocessError):
+            print("could not clear the clipboard", flush=True)
+
+
+class Clips:
+    """The approved answers of a fill step: the short ones go in the prompt, the long ones are on the clipboard one at a time (the model pastes one, says
+    done!"need: next paste", and the next one is put there)."""
+
+    def __init__(self, answers, board):
+        answers = [a for a in answers or [] if isinstance(a, dict) and a.get("text")]
+        self.short = [a for a in answers if len(a["text"]) <= CLIP_CHARS]
+        self.queue = [a for a in answers if len(a["text"]) > CLIP_CHARS]
+        self.board, self.current = board, None
+
+    def take(self):
+        """Puts the next long text on the clipboard. False when there is none; one that cannot be put there is typed like the short ones."""
+        while self.queue:
+            a = self.queue.pop(0)
+            if self.board.set(a["text"]):
+                self.current = a
+                return True
+            self.short.append(a)
+        self.current = None
+        return False
+
+    def fields(self, first):
+        """What the next prompt gets: the short answers (the first time only), and which field is on the clipboard now and how many are still to come."""
+        return {"answers": self.short if first else [], "clipLabel": self.current["label"] if self.current else "", "clipLeft": len(self.queue)}
+
+
+def wants_next_paste(result):
+    return result.get("status") == "done" and bool(re.match(r"\s*need\s*:\s*next\b", str(result.get("text") or ""), re.I))
 
 
 def need_of(result):
@@ -570,6 +698,12 @@ def build_instruction(step, guide=True, device=True, browser=None):
         parts.append("Reply to your request: " + step["moreGot"] + " The page is already open and may be half filled in: look at the screen and carry on, do not redo what is done.")
     if step.get("coverLetters"):
         parts.append("Cover letters already written (each for one application; reuse one only where it fits the job): " + str(step["coverLetters"]))
+    if step.get("answers"):
+        parts.append("Fill in these fields of the form, each with exactly the text given and not a word changed: "
+                     + "; ".join(a["label"] + (f" [{a['kind']}]" if a.get("kind") else "") + f': "{a["text"]}"' for a in step["answers"]) + ".")
+    if step.get("clipLabel"):
+        parts.append(f'The text for the field "{step["clipLabel"]}" is on the clipboard: click that field and press cmd+v, do not type it.'
+                     + (' When it is pasted and the rest is done, finish with done!"need: next paste" and the next text will be on the clipboard.' if step.get("clipLeft") else ""))
     files = step.get("files") or []
     if files:
         lines = []
@@ -701,6 +835,7 @@ class Agent:
         self.browser = browser                                 # None: leave the desk alone around a session
         self.session = UNSEEN                                  # a session is the life of one model server: (relay, key) while it is ready, None while it is not
         self.desk = threading.Lock()                           # clearing the desk takes seconds; a step waits for it rather than racing it
+        self.board = Clipboard()
         self.step_id, self.proc, self.stopped = None, None, False
         self.trail = Trail()                                   # what the last steps did, for the next one
         self.reachable = None                                  # None until the first heartbeat; then whether the backend answered
@@ -773,7 +908,7 @@ class Agent:
                     facts = candidate_facts(profile, facts_limit)
                 text, letter_text = str(resume.get("text") or "")[:resume_limit], str(letter.get("text") or "")[:resume_limit // 2]
             else:                                          # only the cheat sheet: a small model does worse the more it has to read before the first action
-                facts, text, letter_text = cheat_sheet(profile, answer.get("search"), max(CHEAT_CHARS // n, 500)), "", ""
+                facts, text, letter_text = cheat_sheet(profile, answer.get("search"), max(CHEAT_CHARS // n, 500), eeo_facts(answer.get("markdown"))), "", ""
             if answer.get("search"):
                 searches[label] = answer["search"]
             if n == 1:
@@ -816,7 +951,7 @@ class Agent:
     def finish(self, step, result, scrub=lambda t: t):
         """Report a finished step to the backend (and keep the panel's last-step file in step with it)."""
         self.more = None
-        result = {k: ([scrub(i) for i in v] if isinstance(v, list) else scrub(v)[:REPORT_CHARS] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
+        result = {k: (scrubbed(v, scrub) if isinstance(v, (list, dict)) else scrub(v)[:REPORT_CHARS] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
         note_last_step(step, result)
         shutil.rmtree(CANDIDATE_DIR / re.sub(r"\W", "_", str(step["id"])), ignore_errors=True)       # the resume file does not outlive its step
         self.post(f"/agent/steps/{step['id']}/complete", result, retries=5)
@@ -836,27 +971,50 @@ class Agent:
                 return self.finish(step, {"status": "done", "text": "The desk was cleared: the browser was quit and opened fresh."})
         step = {**step, "trail": self.trail.text()}
         deadline = time.time() + step["maxSeconds"]
-        while True:
-            result, scrub = self.run_live(step)
-            more = self.more
-            ask = need_of(result) if more else None
-            if not ask or more is None:
-                break
-            remaining = int(deadline - time.time())
-            if remaining < 30:
-                result = {"status": "failed", "text": "The time ran out while the model was asking for more of the candidate's text."}
-                break
-            reply = more.ask(ask)
-            print(f"step {step['id']}: the model asked for more ({ask[:40]!r}): {'refused: ' + reply[:60] if reply else 'sent'}; {more.left} request(s) left", flush=True)
-            self.post(f"/agent/steps/{step['id']}/events", {"text": f"asked for more of the candidate's text: {ask[:40]}"})
-            step = {**step, "maxSeconds": remaining, **more.fields(reply)}
-        if result["status"] != "stopped":
-            self.trail.add(step["instruction"], result["status"], scrub(result.get("text", "")), result.get("lastActions"), [scrub(d) for d in result.get("deferred") or []], [scrub(w) for w in result.get("warnings") or []])
-        if self.more:
-            result = with_missing(result, self.more.missing)
-        if result.get("status") == "done" and not str(result.get("text") or "").strip() and step.get("context"):
-            result = {**result, "text": "Finished, but the model did not say which fields it filled in or left out. Check the form."}
-        self.finish(step, result, scrub)
+        clips = Clips(step.get("answers"), self.board) if step.get("answers") else None
+        try:
+            if clips:
+                clips.take()
+                step = {**step, **clips.fields(True)}
+                print(f"step {step['id']}: {len(clips.short)} answers in the prompt, {len(clips.queue) + bool(clips.current)} to paste from the clipboard", flush=True)
+            while True:
+                result, scrub = self.run_live(step)
+                if clips and clips.current and wants_next_paste(result):
+                    remaining = int(deadline - time.time())
+                    if remaining < 30:
+                        result = {"status": "failed", "text": "The time ran out while the long texts were being pasted."}
+                        break
+                    if not clips.take():
+                        result = {"status": "done", "text": "All the given texts are in."}
+                        break
+                    print(f"step {step['id']}: the next long text is on the clipboard ({len(clips.queue)} more)", flush=True)
+                    self.post(f"/agent/steps/{step['id']}/events", {"text": "pasting the next long text"})
+                    step = {**step, "maxSeconds": remaining, **clips.fields(False)}
+                    continue
+                more = self.more
+                ask = need_of(result) if more else None
+                if not ask or more is None:
+                    break
+                remaining = int(deadline - time.time())
+                if remaining < 30:
+                    result = {"status": "failed", "text": "The time ran out while the model was asking for more of the candidate's text."}
+                    break
+                reply = more.ask(ask)
+                print(f"step {step['id']}: the model asked for more ({ask[:40]!r}): {'refused: ' + reply[:60] if reply else 'sent'}; {more.left} request(s) left", flush=True)
+                self.post(f"/agent/steps/{step['id']}/events", {"text": f"asked for more of the candidate's text: {ask[:40]}"})
+                step = {**step, "maxSeconds": remaining, **more.fields(reply)}
+            if result["status"] != "stopped":
+                self.trail.add(step["instruction"], result["status"], scrub(result.get("text", "")), result.get("lastActions"), [scrub(d) for d in result.get("deferred") or []], [scrub(w) for w in result.get("warnings") or []])
+            if self.more:
+                result = with_missing(result, self.more.missing)
+            if clips and clips.queue:                          # a long text the model never got to: it is left for a person, said in the report
+                result = with_missing(result, [a["label"] for a in clips.queue], "was not pasted")
+            if result.get("status") == "done" and not str(result.get("text") or "").strip() and step.get("context"):
+                result = {**result, "text": "Finished, but the model did not say which fields it filled in or left out. Check the form."}
+            self.finish(step, result, scrub)
+        finally:
+            if clips:
+                self.board.clear()                             # whatever ended the step, a candidate's text does not stay on the clipboard
 
     def run_live(self, step):
         """One Live run of the step: -> (what is reported for it, the function that hides the secrets)."""
@@ -950,6 +1108,17 @@ class Agent:
         print(("agent started, " if first else "") + ("model server ready: session starts" if now else "model server not ready: " + ("desk cleared" if first else "session over")), flush=True)
         threading.Thread(target=self.clear, args=(bool(now),), daemon=True).start()
 
+    def enter_session(self, step):
+        """A claimed step carries the model server's address, so the session it runs in is known at once. The heartbeat thread only notices a new session on its next
+        round (up to HEARTBEAT_SECONDS later) and would then clear the desk in the middle of the step (run 46: Chrome was quit and reopened while the model was
+        typing the job link). So the desk is cleared here, before Live starts, and the session is recorded so that thread finds nothing left to do."""
+        now = (step.get("relay"), step.get("key"))
+        if not self.browser or not now[0] or not now[1] or now == self.session:
+            return
+        first, self.session = self.session is UNSEEN, now
+        print(("agent started, " if first else "") + "model server ready: session starts (seen from the claimed step)", flush=True)
+        self.clear(True)
+
     def clear(self, open_browser):
         self.trail = Trail()                                   # a fresh screen: nothing of the steps before it applies
         with self.desk:
@@ -980,6 +1149,7 @@ class Agent:
                 continue
             if step:
                 print(f"claimed step {step['id']} of run {step['runId']}: {step['instruction'][:120]!r} (limit {step['maxSeconds']} s)", flush=True)
+                self.enter_session(step)
                 self.run_step(step)
                 polls, since = 0, time.time()
 
@@ -1008,9 +1178,11 @@ def main():
     def terminate(*_):                                         # live/agent.sh stop: do not leave a Live run behind
         if agent.proc and agent.proc.poll() is None:
             agent.proc.terminate()
+        agent.board.clear()
         raise SystemExit(0)
 
     signal.signal(signal.SIGTERM, terminate)
+    agent.board.clear()                                        # a text left on the clipboard by a run that was killed
     agent.loop()
 
 
