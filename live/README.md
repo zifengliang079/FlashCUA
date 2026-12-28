@@ -165,3 +165,11 @@ Treat this as a research system for trusted environments. The rendezvous sends t
 The server saves instructions, actions, and timings in session JSON. By default, it also saves screenshots, rendered prompts, and each compact DeepSeek turn's reasoning. Set `{"dump":false}` to omit those three items from subsequent sessions. The Linux client writes its own screenshots and reports. Generated HTML can contain sensitive content. Keep these files private. Only run trusted replay data, shell setup and check commands, and serialized Python inputs.
 
 For local review, run `python live/viewer.py PATH_TO_SESSION OUTPUT.html`. The viewer shows the reasoning effort and image count for compact DeepSeek sessions. Expand a turn to see the raw tool call and any saved message history. The [design notes](DESIGN.md) document historical experiments.
+
+## Two browsers: searching and filling forms
+
+A step that fills an application form (the backend marks it `keepWindow`) works in a second browser, `LIVE_APPLY_BROWSER` (default Safari; `off` uses `LIVE_BROWSER`). Every other step works in `LIVE_BROWSER` (Chrome). Before Live starts, the agent brings the step's browser to the front and stretches its front window over the screen; for a form step it first opens the job link in a new window of the apply browser. The other browser is left open behind it.
+
+The desk reset (a model session starting or ending, `/mac-clear`) still quits Chrome and minimizes the other apps, but it never quits or minimizes the apply browser, so a filled form stays for review even after the model stops. A clear step with `all` (the admin's "Close kept windows") also closes every window of the apply browser. If the apply browser is not installed, the form is opened in Chrome instead and the log says so.
+
+macOS asks once whether the agent may control Safari (an Automation prompt): accept it at the Mac's screen the first time.

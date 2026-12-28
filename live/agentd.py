@@ -10,7 +10,7 @@ to run and hands over the relay and key of the running server with each step.
 
 Settings come from the environment or the repository's .env: LIVE_AGENT_URL (https://<backend>/api/live), LIVE_AGENT_KEY.
 Optional: LIVE_AGENT_NAME (default: this machine's name), LIVE_BIN, LIVE_SIZE (1280x736), LIVE_ENDPOINT_SYNC=0 (do not touch ~/live/endpoint.json),
-LIVE_BROWSER (the browser opened fresh when the model starts, default Google Chrome), LIVE_CLEAR_DESK=0 (do not clear the screen around a session),
+LIVE_BROWSER (the browser opened fresh when the model starts, default Google Chrome), LIVE_APPLY_BROWSER (the browser that fills application forms, default Safari, "off" = use LIVE_BROWSER; the desk reset never quits or minimizes it), LIVE_CLEAR_DESK=0 (do not clear the screen around a session),
 LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply),
 LIVE_HUMAN_GUIDE=0 (do not add the "when to ask a person" words to the instruction of a step).
 LIVE_DEVICE_NOTE=0 (do not tell the model it is on a Mac: cmd, not ctrl, and that the browser is open).
@@ -71,6 +71,7 @@ REASONS = [("captcha", ("captcha", "not a robot", "robot")), ("login", ("log in"
            ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus"))]
 
 BROWSERS = ["Google Chrome"]                          # the only browser the agent quits (and opens); LIVE_BROWSER names another
+APPLY_BROWSER = "Safari"                               # the browser that fills application forms (LIVE_APPLY_BROWSER; "off" = use the search browser): never quit, never minimized by the desk reset
 KEEP_OPEN = ["Live", "Finder"]                         # everything else visible is minimized (VS Code stays running, just out of the way)
 
 UNSEEN = object()                                      # the model server has not been looked at yet (the agent just started)
@@ -273,12 +274,62 @@ end tell
 """
 
 
-def clear_desk(browser, open_browser):
+def installed(app):
+    """Whether macOS knows an app of this name. `open -Ra` never shows the "Where is <app>?" dialog that naming a missing app to AppleScript does."""
+    try:
+        return subprocess.run(["/usr/bin/open", "-Ra", app], capture_output=True, timeout=10).returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def osa(script, timeout=20):
+    """Run an AppleScript; True when it worked. Never raises: a browser that could not be arranged must not fail the step."""
+    try:
+        done = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=timeout)
+        if done.returncode:
+            print("AppleScript failed:", done.stderr.strip()[-200:], flush=True)
+        return done.returncode == 0
+    except (OSError, subprocess.SubprocessError) as exc:
+        print("AppleScript failed:", type(exc).__name__, flush=True)
+        return False
+
+
+def open_script(browser, url):
+    """AppleScript that opens the link in a new window of the browser (Safari: a new document; Chrome and the like: a new window with one tab)."""
+    b, u = json.dumps(browser), json.dumps(url)
+    if browser == "Safari":
+        return f"tell application {b} to make new document with properties {{URL:{u}}}"
+    return f"tell application {b}\n    make new window\n    set URL of active tab of front window to {u}\nend tell"
+
+
+def front_script(browser):
+    """AppleScript that brings the browser to the front and stretches its front window over the screen, so the other browser's window does not show around it."""
+    b = json.dumps(browser)
+    return f"""
+tell application "Finder" to set area to bounds of window of desktop
+tell application {b} to activate
+delay 0.5
+try
+    tell application {b} to set bounds of front window to {{0, 25, item 3 of area, item 4 of area}}
+end try
+"""
+
+
+def close_script(browser):
+    """AppleScript that closes every window of the browser (the app stays running), when it is running."""
+    b = json.dumps(browser)
+    return f"""
+tell application "System Events" to set alive to name of every application process
+if {b} is in alive then tell application {b} to close every window
+"""
+
+
+def clear_desk(browser, open_browser, keep=KEEP_OPEN):
     """Empty the screen for a session: quit the browser, minimize the rest and, when one starts, open one fresh browser window to start from.
     Never raises: a desk that could not be cleared must not fail the step."""
     t0 = time.time()
     try:
-        done = subprocess.run(["/usr/bin/osascript", "-e", desk_script([browser])], capture_output=True, text=True, timeout=30)
+        done = subprocess.run(["/usr/bin/osascript", "-e", desk_script([browser], keep)], capture_output=True, text=True, timeout=30)
         if done.returncode:
             print("clearing the desk failed:", done.stderr.strip()[-300:], flush=True)
             return
@@ -375,7 +426,7 @@ If something failed but another way worked, finish with done!"<the result> | WAR
 DEVICE = ("This is a Mac: the shortcut key is cmd, never ctrl (cmd+l focuses the browser's address bar, cmd+t opens a tab, cmd+w closes it, "
           "cmd+a selects all, cmd+c and cmd+v copy and paste).")
 FORM_REPORT = ('No one is watching, so never wait for anyone: fill in what the facts cover and leave the rest empty. '
-               'A fact the candidate declined to give is still filled in: pick "Prefer not to say". \
+               'A fact the candidate declined to give is still filled in: pick the decline option the form itself offers, however it is worded ("Declined to identify", "Decline to self-identify", "Decline to state", "Prefer not to say"). \
 When you stop: if every field is filled in, done!"All fields filled in." Else \
 done!"Filled in: <the fields>. | NEEDS HUMAN: <label> [<kind>: <options or limit>]; ... | OPTIONAL: <label> [<kind>]; ..." \
 (required fields left empty after NEEDS HUMAN, optional ones after OPTIONAL, a tail with none left out).')
@@ -461,8 +512,9 @@ def cheat_sheet(profile, brief=None, limit=CHEAT_CHARS, eeo=None):
         text = str(value).strip() if value not in (None, "", [], {}) else ""
         if text:
             out[key] = text[:CHEAT_LINE]
+    keep = set(eeo or {})                                  # the self-identification answers are short and every form asks them: they go last, after every other fact
     while len(json.dumps(out, ensure_ascii=False)) > limit and out:
-        out.popitem()                                      # the last (least asked for) facts go first
+        out.pop(next((k for k in reversed(out) if k not in keep), next(reversed(out))))   # the last (least asked for) facts go first
     return out
 
 
@@ -700,7 +752,8 @@ def build_instruction(step, guide=True, device=True, browser=None):
     """The words given to the model: the task, then the facts it may use, the sources it may try, how to ask for a person, and for a rerun what the last attempt did."""
     parts = [step["instruction"]]
     if device:
-        parts.append(DEVICE + (f" {browser} is already open in a fresh window." if browser else ""))
+        parts.append(DEVICE + (f" {browser} is already open with the application page loaded in front: work in that window, do not open another window or tab." if browser and step.get("keepWindow")
+                               else f" {browser} is already open in a fresh window." if browser else ""))
     names = step.get("candidates") or []
     if len(names) > 1:
         parts.append(f"The facts{' and resumes' if step.get('resume') else ''} below are of {len(names)} candidates, each labelled with a name: {', '.join(names)}. "
@@ -851,9 +904,10 @@ class AppRun:
 
 class Agent:
     more = None                                            # the candidate's text the model may still ask for (More), for the step that is running
-    def __init__(self, backend, live_bin, size, sync=True, launch="app", browser=None):
+    def __init__(self, backend, live_bin, size, sync=True, launch="app", browser=None, apply_browser=None):
         self.api, self.live_bin, self.size, self.sync, self.launch = backend, live_bin, size, sync, launch
         self.browser = browser                                 # None: leave the desk alone around a session
+        self.apply_browser = apply_browser                     # fills application forms; the desk reset leaves it alone (None: forms are filled in self.browser)
         self.session = UNSEEN                                  # a session is the life of one model server: (relay, key) while it is ready, None while it is not
         self.desk = threading.Lock()                           # clearing the desk takes seconds; a step waits for it rather than racing it
         self.board = Clipboard()
@@ -989,7 +1043,9 @@ class Agent:
             print(f"step {step['id']}: an admin asked for a clear desk", flush=True)
             self.clear(True)
             if step["kind"] == "clear":
-                return self.finish(step, {"status": "done", "text": "The desk was cleared: the browser was quit and opened fresh."})
+                closed = bool(step.get("all") and self.apply_browser and osa(close_script(self.apply_browser)))
+                return self.finish(step, {"status": "done", "text": "The desk was cleared: the browser was quit and opened fresh." + (f" The windows of {self.apply_browser} were closed too." if closed else "")})
+        step = self.show(step)
         step = {**step, "trail": self.trail.text()}
         deadline = time.time() + step["maxSeconds"]
         clips = Clips(step.get("answers"), self.board) if step.get("answers") else None
@@ -1041,7 +1097,7 @@ class Agent:
         """One Live run of the step: -> (what is reported for it, the function that hides the secrets)."""
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
-        args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
+        args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", step.get("front") or self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
         lines, last_post, proc = [], 0.0, None
         pulse = {"at": None, "stalled": False, "blocked": None, "asked": False}  # when the latest action came (None before the first), whether it was too long ago, and whether circling() ended the run
         waited = time.time()
@@ -1143,7 +1199,24 @@ class Agent:
     def clear(self, open_browser):
         self.trail = Trail()                                   # a fresh screen: nothing of the steps before it applies
         with self.desk:
-            clear_desk(self.browser, open_browser)
+            clear_desk(self.browser, open_browser, KEEP_OPEN + [self.apply_browser] if self.apply_browser else KEEP_OPEN)
+
+    def show(self, step):
+        """The step with "front": the browser that is now in front for it. A step that fills a form (keepWindow) uses the apply browser and has the job link opened
+        there in a new window; every other step uses the search browser. The browser is brought to the front over the other, which is left open behind it."""
+        if not self.browser:
+            return step
+        want = self.apply_browser if step.get("keepWindow") and self.apply_browser else self.browser
+        if want != self.browser and not installed(want):
+            print(f"step {step['id']}: {want} is not installed, using {self.browser}", flush=True)
+            want = self.browser
+        url = str(step.get("jobUrl") or "")
+        if step.get("keepWindow") and url.startswith("https://"):
+            osa(open_script(want, url), 30)
+            time.sleep(2)                                      # let the page start loading before the model takes its first look
+        osa(front_script(want), 30)
+        print(f"step {step['id']}: {want} is in front", flush=True)
+        return {**step, "front": want}
 
     def post(self, path, body, retries=1):
         for attempt in range(retries):
@@ -1195,6 +1268,9 @@ def main():
           f"browser={'off' if env.get('LIVE_CLEAR_DESK') == '0' else env.get('LIVE_BROWSER', 'Google Chrome')} endpoint_sync={'off' if env.get('LIVE_ENDPOINT_SYNC') == '0' else 'on'}", flush=True)
     agent = Agent(Backend(env["LIVE_AGENT_URL"], env["LIVE_AGENT_KEY"], name), live_bin, env.get("LIVE_SIZE", "1280x736"), env.get("LIVE_ENDPOINT_SYNC") != "0", launch,
                   None if env.get("LIVE_CLEAR_DESK") == "0" else env.get("LIVE_BROWSER", "Google Chrome"))
+    wanted = env.get("LIVE_APPLY_BROWSER", APPLY_BROWSER)
+    if agent.browser and wanted.lower() != "off" and wanted != agent.browser:
+        agent.apply_browser = wanted
 
     def terminate(*_):                                         # live/agent.sh stop: do not leave a Live run behind
         if agent.proc and agent.proc.poll() is None:

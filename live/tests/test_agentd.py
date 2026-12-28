@@ -269,10 +269,21 @@ class Candidate(unittest.TestCase):
         sheet = agentd.cheat_sheet({"name": "Ana"}, None, eeo=agentd.eeo_facts(md))
         self.assertEqual(sheet["preferred pronouns"], "declined")
 
+    def test_a_long_profile_never_costs_the_self_identification_answers(self):
+        md = "- **Gender:** I don't wish to answer\n- **Race / ethnicity:** I don't wish to answer\n- **Veteran status:** I don't wish to answer\n- **Disability status:** I don't wish to answer\n"
+        eeo = agentd.eeo_facts(md)
+        profile = {"name": "Joshua", "contact": {"location": "L" * 900}, "skills": ["x" * 900] * 15}
+        for limit in (agentd.CHEAT_CHARS, 700, 500):
+            sheet = agentd.cheat_sheet(profile, {"roles": ["r" * 900], "workArrangement": "w" * 900}, limit, eeo)
+            self.assertTrue(set(eeo) <= set(sheet), (limit, sorted(sheet)))
+            self.assertEqual(sheet["name"], "Joshua")
+        self.assertNotIn("veteran status", agentd.cheat_sheet({"name": "Ana"}, None, eeo=agentd.eeo_facts("- **Gender:** Male")))
+
     def test_a_form_asks_for_optional_fields_left_empty_to_be_named(self):
         text = agentd.build_instruction({"instruction": "Fill the form", "context": {"name": "Ana"}})
         self.assertIn("| OPTIONAL: <label> [<kind>]", text)
-        self.assertIn('pick "Prefer not to say"', text)
+        self.assertIn("pick the decline option the form itself offers", text)
+        self.assertIn('"Declined to identify"', text)
 
     def test_a_form_on_a_job_board_is_not_a_job_search(self):
         for text in ("Navigate to https://jobs.ashbyhq.com/candidhealth/23e8 and then fill the form of this application but do not submit",
@@ -680,6 +691,7 @@ class DeskClearing(unittest.TestCase):
         a.clear = lambda open_browser: cleared.append(open_browser)     # type: ignore[method-assign]
         a.run_live = lambda st: ({"status": "done", "text": "ok"}, lambda t: t)    # type: ignore[method-assign]
         a.finish = lambda st, res, scrub=None: finished.append(res)    # type: ignore[method-assign]
+        a.show = lambda st: st                                    # type: ignore[method-assign]
         return a, cleared, finished
 
     def step(self, **kw):
@@ -712,6 +724,7 @@ class SessionFromClaimedStep(unittest.TestCase):
         a = agentd.Agent(FakeApi(), Path("live"), "1280x736", browser=browser)
         cleared = []
         a.clear = lambda open_browser: cleared.append(open_browser)     # type: ignore[method-assign]
+        a.show = lambda st: st                                    # type: ignore[method-assign]
         return a, cleared
 
     def test_a_new_session_is_cleared_once_before_the_step(self):
@@ -774,6 +787,7 @@ class TrailOfSteps(unittest.TestCase):
 
     def test_the_next_step_is_given_the_trail_and_a_clear_desk_forgets_it(self):
         a = agentd.Agent(FakeApi(), Path("live"), "1280x736", browser="Google Chrome")
+        a.show = lambda st: st                                    # type: ignore[method-assign]
         seen = []
         a.with_candidate = lambda st: (st, None)                  # type: ignore[method-assign]
         a.run_live = lambda st: (seen.append(st["trail"]) or {"status": "done", "text": "filled the form"}, lambda t: t)    # type: ignore[method-assign]
@@ -888,3 +902,75 @@ class FillStep(unittest.TestCase):
         with mock.patch.object(agentd.subprocess, "run", side_effect=OSError):
             self.assertFalse(agentd.Clipboard().set("x"))
             agentd.Clipboard().clear()
+
+
+class WhichBrowser(unittest.TestCase):
+    """A step that fills a form works in the apply browser, every other step in the search browser; the desk reset leaves the apply browser alone."""
+    URL = "https://jobs.example.com/apply/1?x=\"y\""
+
+    def agent(self, apply_browser: str | None = "Safari", browser: str | None = "Google Chrome"):
+        return agentd.Agent(FakeApi(), Path("live"), "1280x736", browser=browser, apply_browser=apply_browser)  # type: ignore[arg-type]
+
+    def step(self, **kw):
+        return {"id": "s1", "kind": "task", "instruction": "Fill the form", "maxSeconds": 300, "key": "k", "relay": "r", **kw}
+
+    def show(self, a, step, installed=True):
+        scripts = []
+        with mock.patch.object(agentd, "osa", side_effect=lambda script, timeout=20: scripts.append(script) or True), \
+                mock.patch.object(agentd, "installed", return_value=installed), mock.patch.object(agentd.time, "sleep"):
+            out = a.show(step)
+        return out, scripts
+
+    def test_a_form_step_opens_its_link_in_the_apply_browser_and_brings_it_to_the_front(self):
+        out, scripts = self.show(self.agent(), self.step(keepWindow=True, jobUrl=self.URL))
+        self.assertEqual(out["front"], "Safari")
+        self.assertIn("make new document", scripts[0])
+        self.assertIn(json.dumps(self.URL), scripts[0])             # the quote in the link is escaped, not part of the script
+        self.assertIn('tell application "Safari" to activate', scripts[1])
+
+    def test_any_other_step_brings_the_search_browser_to_the_front(self):
+        out, scripts = self.show(self.agent(), self.step())
+        self.assertEqual(out["front"], "Google Chrome")
+        self.assertEqual(len(scripts), 1)
+        self.assertIn('tell application "Google Chrome" to activate', scripts[0])
+
+    def test_without_the_apply_browser_installed_the_form_is_opened_in_chrome(self):
+        out, scripts = self.show(self.agent(), self.step(keepWindow=True, jobUrl=self.URL), installed=False)
+        self.assertEqual(out["front"], "Google Chrome")
+        self.assertIn("make new window", scripts[0])
+
+    def test_a_desk_that_is_left_alone_is_left_alone(self):
+        out, scripts = self.show(self.agent(browser=None, apply_browser=None), self.step(keepWindow=True, jobUrl=self.URL))
+        self.assertNotIn("front", out)
+        self.assertEqual(scripts, [])
+
+    def test_a_link_that_is_not_https_is_not_opened(self):
+        _, scripts = self.show(self.agent(), self.step(keepWindow=True, jobUrl="http://x.example/a"))
+        self.assertEqual(len(scripts), 1)
+
+    def test_the_reset_neither_quits_nor_minimizes_the_apply_browser(self):
+        script = agentd.desk_script(["Google Chrome"], agentd.KEEP_OPEN + ["Safari"])
+        self.assertIn('set browsers to {"Google Chrome"}', script)
+        self.assertIn('"Safari"', script.split("set keepOpen to")[1].split("\n")[0])
+
+    def test_the_prompt_names_the_browser_that_is_in_front(self):
+        text = agentd.build_instruction({**self.step(keepWindow=True), "front": "Safari"}, guide=False, browser="Safari")
+        self.assertIn("Safari is already open with the application page loaded in front", text)
+        plain = agentd.build_instruction(self.step(), guide=False, browser="Google Chrome")
+        self.assertIn("Google Chrome is already open in a fresh window", plain)
+
+    def test_the_scripts(self):
+        self.assertIn("bounds of front window", agentd.front_script("Safari"))
+        self.assertIn('close every window', agentd.close_script("Safari"))
+        self.assertIn("set URL of active tab", agentd.open_script("Google Chrome", "https://a.example/x"))
+
+    def test_a_clear_with_all_also_closes_the_apply_browser(self):
+        a = self.agent()
+        finished = []
+        a.clear = lambda open_browser: None                       # type: ignore[method-assign]
+        a.with_candidate = lambda st: (st, None)                  # type: ignore[method-assign]
+        a.finish = lambda st, res, scrub=None: finished.append(res)    # type: ignore[method-assign]
+        with mock.patch.object(agentd, "osa", return_value=True) as osa:
+            a.run_step(self.step(kind="clear", clear=True, all=True))
+        self.assertTrue(any("close every window" in c.args[0] for c in osa.call_args_list))
+        self.assertIn("Safari were closed", finished[0]["text"])
