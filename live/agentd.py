@@ -166,6 +166,21 @@ def turn_texts(lines):
     return turns
 
 
+SPOT = 25                                              # clicks this close (pixels) count as the same spot
+
+
+def act_key(text):
+    """The last RIL action in a turn as (verb, text or spot), or None when it has none: «click!650,457» -> ("click", (26, 18)); so two clicks far apart are different."""
+    found = re.findall(r"«(\w+)!([^»]*)»?", text)
+    if not found:
+        return None
+    verb, args = found[-1]
+    nums = re.findall(r"-?\d+", args)
+    if verb in ("click", "dblclick", "rclick", "move", "drag") and len(nums) >= 2:
+        return verb, tuple(int(n) // SPOT for n in nums[:2])
+    return verb, args.strip()
+
+
 def circling(lines):
     """None, or why the run is going nowhere: "captcha" when its last turns keep talking about a human check, "loop" when they say the same thing again and again.
     A run that does this spends its whole time limit (run 21: 206 clicks on one challenge), so it is ended early and a person is asked.
@@ -175,12 +190,18 @@ def circling(lines):
     waiting = ["noop!" in " ".join(t) for t in raw]
     if len(raw) >= NOOP_STALL and all(waiting[-NOOP_STALL:]):
         return "loop"
-    acting = [clip(thought(t), ACTION_CLIP) for t, w in zip(raw, waiting) if not w]
+    scrolling = ["«scroll!" in " ".join(t) for t in raw]  # a page scrolled the same way again and again is reading a long page, not a loop
+    kept = [(t, w) for t, w, sc in zip(raw, waiting, scrolling) if not w and not sc]
+    acting = [clip(thought(t), ACTION_CLIP) for t, _ in kept]
     turns = acting[-LOOP_TURNS:]
     if len(turns) < LOOP_TURNS:
         return None
     if sum(bool(CHALLENGE.search(t)) for t in turns) >= CHALLENGE_TURNS:
         return "captcha"
+    keys = [act_key(t) for t in turns]
+    if all(keys):                                          # every turn did something on screen: the same again means the same action at the same spot, not just the same words
+        same = sum(a == b for a, b in zip(keys, keys[1:]))
+        return "loop" if same >= LOOP_PAIRS else None
     words = [set(re.findall(r"\w+", t.lower())) for t in turns]
     same = sum(len(a & b) / max(1, len(a | b)) >= LOOP_SIMILAR for a, b in zip(words, words[1:]))
     return "loop" if same >= LOOP_PAIRS else None

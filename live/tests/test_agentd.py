@@ -647,6 +647,18 @@ class Circling(unittest.TestCase):
         self.assertIsNone(self.circling([f"{i}  {i} «noop!»" for i in range(1, agentd.NOOP_STALL)]))
         self.assertEqual(self.circling([f"{i}  {i} «noop!»" for i in range(1, agentd.NOOP_STALL + 1)]), "loop")
 
+    def test_clicks_at_different_places_are_not_a_loop(self):
+        # run 47: scroll, then clicks at 650,270 and 650,457 and so on shared most of their words, but every one did something else on the page
+        spots = [(650, 270), (650, 457), (400, 300), (900, 512), (650, 150), (300, 600), (800, 200), (500, 700), (650, 380), (250, 450), (700, 600)]
+        lines = [f"{i}  {i} «click!{x},{y}»" if i % 3 else f"{i}  {i} «scroll!25,600,500»" for i, (x, y) in enumerate(spots, 1)]
+        self.assertIsNone(self.circling(lines))
+
+    def test_the_same_click_at_the_same_spot_again_and_again_is_a_loop(self):
+        self.assertEqual(self.circling([f"{i}  {i} «click!650,{457 + i % 3}»" for i in range(1, 12)]), "loop")
+
+    def test_scrolling_a_long_page_the_same_way_is_not_a_loop(self):
+        self.assertIsNone(self.circling([f"{i}  {i} «scroll!25,600,500»" for i in range(1, 15)]))
+
     def test_outcome_for_a_run_ended_by_circling(self):
         o = agentd.outcome(None, "", False, acted=40, last=["rotate the tile"], blocked="captcha")
         self.assertEqual((o["status"], o["reason"]), ("needs_human", "captcha"))
