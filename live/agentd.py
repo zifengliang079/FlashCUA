@@ -33,6 +33,8 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import work                                                  # AH-601: a step of many small browser units, run here and uploaded once
+
 ROOT = Path(__file__).resolve().parent.parent
 END = re.compile(r'\b(done|fail)!"((?:[^"\\]|\\.)*)"')
 END_BARE = re.compile(r'«(done|fail)!([^"»][^»]*)»')       # the model sometimes leaves the quotes out: «done!Berlin is the largest.»
@@ -66,7 +68,7 @@ FACTS_CHARS, RESUME_CHARS, FILE_BYTES = 4000, 6000, 10_000_000
 FULL_CONTEXT = os.environ.get("LIVE_CANDIDATE_FULL") == "1"            # give the model the whole profile, resume and cover letters (default: a short cheat sheet)
 TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS|OPTIONAL)\s*:\s*", re.I)
 FIELD = re.compile(r"^(?P<label>.+?)\s*\[(?P<kind>[A-Za-z ]{2,20}?)(?:\s*:\s*(?P<detail>[^\]]*))?\]\s*$")      # a form field the model left: "Pronouns [select: he/him, she/her]"
-FIELD_LIMIT, FIELD_LABEL, FIELD_DETAIL = 40, 150, 300
+FIELD_LIMIT, FIELD_LABEL, FIELD_DETAIL = 40, 150, 1500      # the detail holds a choice field's options: a list of states is about 700 characters, and an option cut off is an option the form never offers
 REASONS = [("captcha", ("captcha", "not a robot", "robot")), ("login", ("log in", "login", "sign in", "password", "2fa", "two-factor", "verification code")),
            ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus"))]
 
@@ -1033,8 +1035,37 @@ class Agent:
         self.step_id = None
         print(f"step {step['id']} ({step['kind']}): {result['status']}" + (f" ({result['reason']})" if result.get("reason") else ""), flush=True)
 
+    def run_work(self, step):
+        """A `work` step (AH-601): the backend's list of small browser units, run one after another with Live. Every finished unit is saved on this Mac at once
+        (a restart, or the same work sent again, carries on from the first unit without a result) and everything is uploaded in ONE post when the list is done,
+        a stop was asked for or the time is up; only then is the local copy deleted. The backend keeps the permanent copy and does the parsing and the logic."""
+        spec = step.get("work") if isinstance(step.get("work"), dict) else {}
+        rules = spec.get("rules") if isinstance(spec.get("rules"), dict) else {}
+        units, work_id = work.clean_units(spec.get("units")), spec.get("workId") or step["runId"]
+        if not units:
+            return self.finish(step, {"status": "failed", "text": "The work step had no usable units."})
+        store = work.WorkStore(work_id)
+        step = self.show(step)
+        base = {k: step[k] for k in ("id", "relay", "key", "front") if k in step}
+        kept = len(store.results())
+        print(f"step {step['id']}: work {work_id}: {len(units)} units, {kept} already done on this Mac", flush=True)
+
+        def run_unit(unit):
+            result, scrub = self.run_live({**base, "kind": "task", "instruction": unit["instruction"], "maxSeconds": unit["maxSeconds"]})
+            return {"status": result["status"], "text": scrub(str(result.get("text") or "")), "reason": result.get("reason")}
+
+        reason = work.run_units(units, rules, store, run_unit, lambda: self.stopped, lambda text: self.post(f"/agent/steps/{step['id']}/events", {"text": text}))
+        sent = self.post(f"/agent/steps/{step['id']}/work", work.upload_body(work_id, units, store, reason), retries=5)
+        if sent is None:                                       # not uploaded: the folder stays, and the backend sends the same work again
+            return self.finish(step, {"status": "failed", "text": f"The work ended ({reason}) but the upload failed; the results are kept on this Mac."})
+        text = work.summary(units, store, reason)
+        store.clear()
+        self.finish(step, {"status": "stopped" if reason == "stopped" else "done", "text": text})
+
     def run_step(self, step):
         self.step_id, self.stopped = step["id"], False
+        if step["kind"] == "work":
+            return self.run_work(step)
         print(f"step {step['id']} ({step['kind']}) claimed, launching Live via {self.launch}", flush=True)
         step, early = self.with_candidate(step)
         if early:
@@ -1227,6 +1258,9 @@ class Agent:
                 time.sleep(2 * (attempt + 1))
 
     def loop(self):
+        gone = work.prune()
+        if gone:
+            print(f"deleted {gone} old work folder(s) of uploads that never went through", flush=True)
         threading.Thread(target=self.heartbeats, daemon=True).start()
         delay, polls, since = 1, 0, time.time()
         while True:

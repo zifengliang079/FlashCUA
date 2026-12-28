@@ -279,6 +279,12 @@ class Candidate(unittest.TestCase):
             self.assertEqual(sheet["name"], "Joshua")
         self.assertNotIn("veteran status", agentd.cheat_sheet({"name": "Ana"}, None, eeo=agentd.eeo_facts("- **Gender:** Male")))
 
+    def test_the_options_of_a_long_select_are_reported_whole(self):
+        states = ", ".join(["Alabama", "Alaska", "Arizona", "New Hampshire", "New Jersey", "New Mexico", "New York", "Ohio", "Texas", "Utah", "Wyoming"] * 5 + ["Outside of United States"])
+        fields = agentd.form_fields([f"State [select: {states}]"], [])
+        self.assertEqual(fields[0]["detail"], states)
+        self.assertGreater(len(states), 300)
+
     def test_a_form_asks_for_optional_fields_left_empty_to_be_named(self):
         text = agentd.build_instruction({"instruction": "Fill the form", "context": {"name": "Ana"}})
         self.assertIn("| OPTIONAL: <label> [<kind>]", text)
