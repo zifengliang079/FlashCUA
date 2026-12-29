@@ -1,5 +1,5 @@
 """One session as a web page: every turn with the screenshot the model got, what it was told, its reasoning, its action, and the times.
-python viewer.py <session json> [out.html] [log.jsonl of the reaction page]      (sessions record screenshots with the option "dump")
+python viewer.py <session json | folder of log parts | entries.jsonl> [out.html] [log.jsonl of the reaction page]      (sessions record screenshots with the option "dump")
 All times on the server's clock. The Mac's times come over with its clock offset (from its pings: error about half a round trip); the page's wall-clock times
 and the barcode in its corner (the time each of its frames was drawn) with the Mac's wall clock."""
 import html
@@ -7,7 +7,8 @@ import json
 import sys
 from pathlib import Path
 
-src = Path(sys.argv[1]); out = Path(sys.argv[2]) if len(sys.argv) > 2 else src.with_suffix(".html"); L = json.loads(src.read_text())
+import logship
+src = Path(sys.argv[1]); out = Path(sys.argv[2]) if len(sys.argv) > 2 else src.with_suffix(".html"); L = logship.load(src)      # (a session json, or log parts: a folder with log/ and screens/, an entries file)
 C = [e for e in L if isinstance(e, dict) and "clock" in e]; best = min(C, key=lambda e: e["rtt"]) if C else None
 mac = (lambda t: t + best["offset"]) if best else None                               # Mac clock -> server clock
 wall = (lambda t: t - best["clock"] + best["offset"]) if best else None             # wall clock (Mac, browser) -> server clock
@@ -63,7 +64,7 @@ for e in L:
     steps = "".join(f"<br>at Mac {s(mac(x['got']))}, posted {s(mac(x['done']))} (+{mac(x['done']) - e['end']:.0f} ms after end)" for x in did.get(e["n"], [])) if mac else ""
     frame = f"frame {e.get('frame')} at server {s(e.get('got'))}<br>" if not is_compact or e.get("frame") is not None else ""
     times = mac_t + frame + (f"P start {s(e['p'])}<br>first token {s(e['first'])} (+{e['first'] - e['p']:.0f} ms)<br>"
-             f"end {s(e['end'])} (+{e['end'] - e['p']:.0f} ms)<br>{e.get('tokens')} tokens, prompt {e.get('prompt')}" + (f"<br>asked again {e['redo']}x" if e.get("redo") else "") + steps)
+             f"end {s(e['end'])} (+{e['end'] - e['p']:.0f} ms)<br>{e.get('tokens')} tokens, prompt {e.get('prompt')}" + (f"<br>asked again {e['redo']}x" if e.get("redo") else "") + (f"<br>attempt {e['attempts']}" if e.get("attempts", 1) > 1 else "") + steps)
     noop = "noop!" in e["text"] and "«" in e["text"] and e["text"].partition("«")[2].strip() == "noop!»"
     label = "Message history" if is_compact else "whole prompt"
     asked = f"<details><summary>{label}</summary><pre>{esc(e['asked'])}</pre></details>" if e.get("asked") else ""
@@ -73,6 +74,7 @@ for e in L:
         told += f'<div class="context">Images in context · {int(e.get("images", 0))}</div>'
         asked = (f'<details><summary>Raw model output</summary><pre>{esc(e["raw"])}</pre></details>'
                  + asked)
+    told += "".join(f"<div class=say>rejected #{x.get('attempt')}: {esc(x.get('text'))} ({esc(x.get('why'))})</div>" for x in e.get("rejected") or [])
     rows.append((e["p"], f"<tr class='{'noop' if noop else ''}'><td class=t>{s(e['p'])}<br>#{e['n']}</td><td>{img}</td><td>{told}</td><td><pre>{esc(e.get('thought', 'Not recorded'))}</pre></td>"
                          f"<td><pre class=act>{esc(e['text'])}</pre>{asked}</td><td class=tm>{times}</td></tr>"))
 for x in page:

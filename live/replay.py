@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).parent; sys.path.insert(0, str(HERE))
+import logship
 import wire
 
 ap = argparse.ArgumentParser(); ap.add_argument("files", nargs="+"); ap.add_argument("--variants", required=True); ap.add_argument("--n", type=int, default=4)
@@ -75,7 +76,7 @@ def sync(tag):
 
 img, sent_imgs, k = {}, set(), 0
 for path in a.files:
-    d = json.loads(Path(path).read_text()); T = turns(d); M = moments(T, a.per)
+    d = logship.load(path); T = turns(d); M = moments(T, a.per)
     if not M: print(f"{path}: no screenshots recorded, skipped", flush=True); continue
     task = " / ".join(e["say"] for e in T if e.get("say"))
     link.send(wire.CTRL, wire.ctrl(replay_clear=1)); sent_imgs.clear()

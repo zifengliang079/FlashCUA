@@ -12,6 +12,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).parent))
+import logship
 import wire
 
 sys.dont_write_bytecode = True
@@ -135,12 +136,14 @@ async def main(run, argv):
                 while links.empty() and not s.closed: await asyncio.sleep(.02)
                 s.closed = True; s.wake.set()
             over = asyncio.create_task(newest())
+            how = ""
             try: await s.run()
             except Exception:
-                import traceback; traceback.print_exc(); s.closed = True
+                import traceback; traceback.print_exc(); s.closed = True; how = "failed"
             beat.cancel(); over.cancel()
             if ears: ears.cancel()
             if s.dumping: await asyncio.gather(*s.dumping, return_exceptions=True)
+            logship.end(s, how or None)                                                # (the end entry of the session log)
             # Only complete logs may be picked up by the launcher.
             log = run / f"session{k:05d}.json"
             if impl is not session and o.get("timestamp_logs"):

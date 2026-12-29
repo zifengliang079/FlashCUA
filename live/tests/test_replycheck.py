@@ -1,0 +1,71 @@
+"""The reply format check (live/replycheck.py), without torch: what counts as one command, and what happens after a reply that is not."""
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import replycheck as rc
+
+
+def decide(replies):
+    """Replies in the order the model gives them in one turn -> (what happened, attempts, rejected): the loop of Session._generate_turn without the model."""
+    rejected = []
+    for attempt, r in enumerate(replies, 1):
+        why = rc.check(r); step = rc.action(attempt, why)
+        if step == "accept": return "run", attempt, rejected
+        rejected.append(dict(attempt=attempt, text=r, why=why))
+        if step == "human": return rc.HUMAN, attempt, rejected
+    raise AssertionError("the model was not asked often enough")
+
+
+class Check(unittest.TestCase):
+    def test_valid(self):
+        for r in ("«click!200,300»", "«key!return»", "«done!\"found it\"»", "«noop!»", "«scroll!-3»", "«type!\"hello\"»"):
+            self.assertIsNone(rc.check(r), r)
+
+    def test_prose_and_one_command(self):
+        self.assertIsNone(rc.check("The form is open, now the name. «click!200,300»"))
+        self.assertIsNone(rc.check("«click!200,300» and then we will see"))
+
+    def test_plain_sentence(self):
+        self.assertEqual(rc.check("The page has loaded and the form is visible."), "no command")
+
+    def test_misspelled_command(self):
+        self.assertIn("no event clik", rc.check("«clik!200,300»"))
+        self.assertEqual(rc.check("clik!200,300"), "no command")
+        self.assertIn("not a number", rc.check("«click!abc,300»"))
+
+    def test_two_commands(self):
+        self.assertEqual(rc.check("«click!1,2» «click!3,4»"), "more than one command")
+        self.assertEqual(rc.check("«click!1,2>key!return»"), "more than one command")
+
+    def test_empty(self):
+        for r in ("", "   ", None, "«", "««»"): self.assertIsNotNone(rc.check(r), repr(r))
+
+    def test_valid_command_among_bad_one(self):
+        self.assertIsNotNone(rc.check("«click!1,2» «clik!3,4»"))
+
+
+class Retry(unittest.TestCase):
+    OK, BAD = "«click!200,300»", "I will click the button now."
+
+    def test_first_time(self): self.assertEqual(decide([self.OK]), ("run", 1, []))
+
+    def test_second_time(self):
+        r = decide([self.BAD, self.OK]); self.assertEqual(r[:2], ("run", 2)); self.assertEqual([x["attempt"] for x in r[2]], [1]); self.assertEqual(r[2][0]["text"], self.BAD)
+
+    def test_third_time(self):
+        r = decide(["«clik!1,2»", self.BAD, self.OK]); self.assertEqual(r[:2], ("run", 3)); self.assertEqual([x["attempt"] for x in r[2]], [1, 2])
+
+    def test_needs_human(self):
+        r = decide([self.BAD, "«clik!1,2»", "«click!1,2» «click!3,4»"])
+        self.assertEqual(r[:2], (rc.HUMAN, 3)); self.assertEqual(len(r[2]), 3)
+        self.assertEqual(rc.HUMAN, '«fail!"human: invalid format"»'); self.assertIsNone(rc.check(rc.HUMAN)); self.assertNotIn("done!", rc.HUMAN)
+
+    def test_steps(self):
+        self.assertEqual([rc.action(n, "x") for n in (1, 2, 3, 4)], ["remind", "force", "human", "human"]); self.assertEqual(rc.action(2, None), "accept")
+
+    def test_reminder_tells_how_to_finish(self): self.assertIn("done!", rc.REMINDER); self.assertIn("«click!", rc.REMINDER)
+
+
+if __name__ == "__main__": unittest.main()

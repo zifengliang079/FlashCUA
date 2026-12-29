@@ -101,7 +101,11 @@ case "run":                                                   // a session witho
     guard let s = Session(relay: relay, eyes: eyes, hands: hands) else { fail("could not connect") }
     print(String(format: "connected in %.0f ms, round trip %.1f ms", Clock.ms() - t0, s.rtt)); s.onClosed = { print("closed") }
     print("permissions: accessibility=\(AXIsProcessTrusted()) postEvent=\(CGPreflightPostEventAccess()) screenCapture=\(CGPreflightScreenCaptureAccess()) pid=\(getpid())")      // keys and clicks are dropped without a word when postEvent is false
-    let early = args.contains("--until-done"); s.onAction = { n, text, fin in if fin { if early, text.contains("done!") { finished = finished ?? Clock.ms() } else { finished = nil }; print(String(format: "%7.0f  %d %@", Clock.ms() - t0, n, text)) } }
+    // For the agent's report (live/agentd.py): one line per turn with what the server recorded, one per action that could not be run, and a picture on an error or a hand-over to a person (--shots <folder>).
+    let shots = opt("shots"); func shot(_ n: UInt32, _ kind: String) { guard let d = shots, eyes.save(to: "\(d)/turn-\(n)-\(kind).jpg") else { return }; print("SHOT \(n) \(kind) \(d)/turn-\(n)-\(kind).jpg") }
+    let early = args.contains("--until-done"); s.onAction = { n, text, fin in if fin { if early, text.contains("done!") { finished = finished ?? Clock.ms() } else { finished = nil }; print(String(format: "%7.0f  %d %@", Clock.ms() - t0, n, text)); if text.contains("fail!") || text.contains("answer!") { shot(n, "handoff") } } }
+    s.onTurn = { t in let keep = ["n", "frame", "got", "p", "first", "end", "text", "thought", "rtt", "attempts", "rejected"], o = t.filter { keep.contains($0.key) }; if JSONSerialization.isValidJSONObject(o), let d = try? JSONSerialization.data(withJSONObject: o), let j = String(data: d, encoding: .utf8) { print("TURN " + j) } }
+    s.onError = { n, e in print("TURNERR \(n) " + e.replacingOccurrences(of: "\n", with: " ")); shot(n, "error") }
     s.start(); s.ctrl(["settle_ms": num("settle", 0), "after_action": !args.contains("--free")]); if let x = opt("options"), let o = try? JSONSerialization.jsonObject(with: Data(x.utf8)) { s.ctrl(["options": o]) }; usleep(400_000); if let x = opt("say") { s.say(x) }
     let ears = Ears(); ears.limit = num("limit", 200)
     if let x = opt("hear") {                                   // a sound file instead of the microphone; --mac: the recognizer of this Mac, else the server's

@@ -14,6 +14,8 @@ from pathlib import Path
 
 import torch
 
+import replycheck
+import logship
 import wire
 
 now = lambda: time.perf_counter() * 1e3
@@ -401,7 +403,7 @@ class Session:
         self.engine, self.link, self.frames, self.o, self.loop = engine, link, frames, o, asyncio.get_running_loop()
         self.ctx = self.context_type(frames)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
-        self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
+        self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.sid = None; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
         if id(self.ctx.tok) not in DUMP_TOK: import copy; DUMP_TOK[id(self.ctx.tok)] = copy.deepcopy(self.ctx.tok)     # (the dump decodes in a thread: a tokenizer of its own)
         self.pressed = []                                                                  # what keydown! and mousedown! hold down now, for the screenshots to say
@@ -539,7 +541,9 @@ class Session:
             self.done_at[n] = max(float(m["done"]), self.done_at.get(n, 0.0))
             for k in list(self.done_at):
                 if k < n - 8 and k != keep_ack: del self.done_at[k]
-        if "options" in m: self.o.update(m["options"]); self._settings()
+        if "options" in m:
+            self.o.update(m["options"]); self._settings()
+            if not self.sid and re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(self.o.get("session_id", ""))): self.sid = self.o["session_id"]; logship.begin(self)      # (the Mac's id for this session: the log is named by it)
         if "settle_ms" in m: self.settle = float(m["settle_ms"])
         self.wake.set()
 
@@ -664,28 +668,35 @@ class Session:
         await self._generate_turn(f, say, heard, small, t_turn)
 
     async def _generate_turn(self, f, say, heard, small, t_turn):
-        c, redo = self.ctx, 0
+        c, redo, attempt, rejected, hint, forced, halted = self.ctx, 0, 1, [], "", False, False             # (a reply that is not exactly one command is asked for again, in this turn: replycheck)
         while True:
-            t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, stamp); gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
+            t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, (stamp + hint).strip()); ids = self._forced(ids) if forced else ids; gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
             async for out in gen:
                 if not t_first:
                     if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
                     t_first = now(); cached = getattr(out, "num_cached_tokens", None); self.n += 1; self.acts.append([self.n, f.n if f else self.used, False, c.lead]); act = self.acts[-1]; del self.acts[:-4]
-                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program((lambda t: ds_calls(t, out.finished) if getattr(c, "calls", False) else ds_points(re.sub(r"^«+", "«", t)) if c.format == "deepseek" else t)(c.lead + text if c.effort == "off" else text.partition(c.mark)[2]), out.finished, self.one)
+                o = out.outputs[0]; text += o.text; toks.extend(o.token_ids); act[3], ends = program((lambda t: ds_calls(t, out.finished) if getattr(c, "calls", False) else ds_points(re.sub(r"^«+", "«", t)) if c.format == "deepseek" else t)(("«" if forced else c.lead) + text if c.effort == "off" or forced else text.partition(c.mark)[2]), out.finished, self.one)
                 act[2] = out.finished; self._send()
                 if self.stopped or ends: break
             await gen.aclose()
-            if not again: break
+            if not again:
+                why = None if self.stopped else replycheck.check(act[3])                           # (the program found in the answer: a few characters, once per answer)
+                if why is None: break
+                rejected.append(dict(attempt=attempt, text=((("«" if forced else c.lead) + text if c.effort == "off" or forced else text.partition(c.mark)[2]) or text)[:600], why=why))
+                act[3] = ""; act[2] = True; self._send(); step = replycheck.action(attempt, why); attempt += 1       # (nothing of it was carried out: only a command that is complete goes to the Mac)
+                if step == "human": halted = True; self.n += 1; self.acts.append([self.n, f.n if f else self.used, True, replycheck.HUMAN]); act = self.acts[-1]; del self.acts[:-4]; self._send(); break
+                hint, forced = " " + replycheck.REMINDER, step == "force" and self._forced() is True
+                if (g := self.latest) is not None and f is not None and g.n > f.n:                  # the newest screenshot
+                    f = g; self.used = f.n; small = self.loop.run_in_executor(None, self._shrink, f, None if f.raw is not None else f.item["pixel_values"].data) if self.small and f.item is not None else None
+                continue
             redo += 1
         # Only a sentence, no program: it speaks to the user. Once it may have forgotten the program, and is told so; twice in a row it means that it has finished.
         # An answer with anything like a command in it is never that: it wants to go on, and only its form was wrong.
-        kind = "" if self.stopped else closing(act[3]); self.prose = self.prose + 1 if kind == "sentence" else 0
-        if kind == "done" or self.prose == 2: act[3] = act[3].rstrip() + "\n«done!»"; self.prose = 0
-        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" else ""
+        act[2] = True; self._send(); t_end = now(); body = act[3].partition("«")[2].strip(); thought = text.partition(c.mark)[0] if c.effort != "off" and not forced else ""
         if c.format == "inkling": thought = thought.partition("<|end_message|>")[0]
         if not toks or toks[-1] != c.end: toks.append(c.end)
         made = len(toks)                                                                     # (what it wrote; the history may keep less)
-        answer = text.partition(c.mark)[2] if c.effort != "off" else c.lead + text
+        answer = text.partition(c.mark)[2] if c.effort != "off" and not forced else ("«" if forced else c.lead) + text
         if c.format == "glimmer": toks = c.enc(" to=user<|message|>" + act[3]) + [c.end]       # (its template keeps only the answer of an earlier turn)
         elif c.format == "inkling":                                                          # (as it was understood, in the template's own form; what follows the tail)
             a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]
@@ -695,7 +706,7 @@ class Session:
             # The prompt may already contain the opening «. Store it only once.
             a = act[3][len(c.lead):] if c.lead and act[3].startswith(c.lead) else act[3]
             toks = c.enc((thought + "</think>" if c.effort != "off" else "") + ds_history(a)) + [c.end]
-        elif act[3] != answer and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
+        elif (act[3] != answer or forced) and "«" in act[3]: toks = c.enc((thought + "</think>" if c.effort != "off" else "") + act[3]) + [c.end]        # (in the history as it was understood)
         if "«" not in act[3]: self.errors.setdefault(self.n, []).append(NOTHING)
         idle = body == "noop!»"; evs = re.findall(r'(?:^|>)\s*([a-z]+)!((?:"[^"]*"|[^>»"])*)', body)
         draw = bool(evs) and all(n in DRAW for n, _ in evs)                                 # (drawings change nothing in the screenshots: no waiting for them)
@@ -706,12 +717,21 @@ class Session:
             if "«" in act[3]: self.since = None
             elif self.since is None: self.since = self.need
             self.need, self.need_at = self.n, t_end
-        if not idle or say or self.keep_waits: c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
+        if not halted and (not idle or say or self.keep_waits): c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
         self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
-        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, rtt=self.link.rtt())
+        rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, attempts=attempt - halted, rejected=rejected, rtt=self.link.rtt())
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
         self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))
+        logship.turn(self, rec)                                                             # (the log entry; waits for the screenshot of the dump without blocking)
+
+    def _forced(self, ids=None):
+        """The prompt without the thinking: its tail where the reply starts with «. Without ids: whether the format has such a tail."""
+        c = self.ctx; e = c.enc
+        t = {"qwen4": "<|im_start|>assistant\n<think></think>«", "deepseek": "<｜Assistant｜></think>«", "inkling": "<|message_model|><|content_text|>«"}.get(c.format)
+        w = e(t) if t else list(c.tail) + e(" to=user<|message|>«") if c.format == "glimmer" else None
+        if w is None or c.effort == "off" or getattr(c, "calls", False): return None if ids is None else ids
+        return True if ids is None else list(ids[:-len(c.tail)]) + w if list(ids[-len(c.tail):]) == list(c.tail) else ids
 
     def _shrink(self, f, px):
         """The screenshot as it stays in the history: small. (a thread of its own, while the turn runs)"""

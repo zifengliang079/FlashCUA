@@ -14,6 +14,8 @@ final class Eyes: NSObject, SCStreamOutput, SCStreamDelegate {
     /// For checking the transport: what was really on the screen, one picture per frame sent, as <folder>/<n>.jpg
     var truth: String?, count = 0
     private func keep(_ p: CVPixelBuffer) { guard let truth else { return }; let i = CIImage(cvPixelBuffer: p), n = count; count += 1; try? CIContext().writeJPEGRepresentation(of: i, to: URL(fileURLWithPath: "\(truth)/\(n).jpg"), colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.85]) }
+    /// The newest picture as a JPEG file (for a report to a person: an error, a hand-over). False when there is none yet.
+    func save(to path: String) -> Bool { lock.lock(); let p = newest; lock.unlock(); guard let p else { return false }; return (try? CIContext().writeJPEGRepresentation(of: CIImage(cvPixelBuffer: p), to: URL(fileURLWithPath: path), colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!, options: [kCGImageDestinationLossyCompressionQuality as CIImageRepresentationOption: 0.6])) != nil }
     private var prev = [UInt8](repeating: 0, count: w * h * 4), have = false
     private var video: Video?, alone = true   // H.265 for large changes; `alone`: the next one must not refer to an earlier one
     /// For a new connection: the other side knows nothing yet.

@@ -14,13 +14,16 @@ LIVE_BROWSER (the browser opened fresh when the model starts, default Google Chr
 LIVE_LAUNCH=direct (run the binary as a child of this script; by default it is started through Live.app so the permissions granted to Live.app apply),
 LIVE_HUMAN_GUIDE=0 (do not add the "when to ask a person" words to the instruction of a step).
 LIVE_DEVICE_NOTE=0 (do not tell the model it is on a Mac: cmd, not ctrl, and that the browser is open).
+Reports the backend cannot take (turns, screenshots, a step's result) are kept in ~/live/outbox and sent again when it answers; the agent only pulls, it opens no port.
 LIVE_CANDIDATE_FULL=1 (give the model the candidate's whole profile, resume text and cover letters; by default it gets a short cheat sheet and the resume file to upload).
 
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
 import json
 import os
+import base64
 import re
+import secrets
 import shutil
 import signal
 import socket
@@ -44,7 +47,15 @@ ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel lo
 IDLE_LOG_SECONDS = 60                                  # while waiting for work, say so this often (shows the claim loop is alive)
 LAST_STEP = Path.home() / "live" / "last_step.json"    # the step that last ended needing a person, for a rerun from the panel
 ACTION_CLIP = 800                                      # what the model said in one turn, kept for the report (the "Last: ..." in Slack), is cut at this many characters
-REPORT_CHARS = 20000                                   # the text of a finished step sent to the backend (which posts it to Slack in as many messages as it needs)
+OUTBOX = Path.home() / "live" / "outbox"               # reports the backend could not take (turns, screenshots, a step's result), kept until it can
+TURN_SECONDS, READY_SECONDS = 2.0, 1.0                 # turn reports go out in a batch this often; a turn waits this long for its action line (the "executed" flag) before it is sent
+SEND_TIMEOUT, OUTBOX_FILES, OUTBOX_DAYS = 10, 2000, 3  # seconds for one report request; reports kept at most (the oldest go first); days after which an unsent report is dropped
+SHOT_BYTES, TURN_THOUGHT, TURN_BATCH = 1_500_000, 2000, 500   # a screenshot sent at most this big (JPEG bytes), the thought kept per turn, turns in one request
+COMMAND = re.compile(r"«[^»]*»?")                      # the command in what the model said in a turn
+URGENT = re.compile(r"\b(done|fail|answer)!")          # a turn that ends the run or asks a person: reported at once
+TRIP = re.compile(r"connected in [\d.]+ ms, round trip ([\d.]+) ms")      # the line Live prints when it is connected to the model
+ACTION_N = re.compile(r"^\s*\d+\s+(\d+)\s")            # the turn number of an action line
+REPORT_CHARS = 20000                                  # the text of a finished step sent to the backend (which posts it to Slack in as many messages as it needs)
 
 
 def clip(text, limit):
@@ -106,6 +117,19 @@ class Backend:
                                      headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.load(r).get("result") or {}
+
+    def send(self, path, body, timeout=SEND_TIMEOUT):
+        """call() for the report routes: the answer as the backend gave it ({"result": {...}} or the object itself)."""
+        req = urllib.request.Request(self.url + path, method="POST", data=json.dumps(body).encode(),
+                                     headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw = r.read()
+        try:
+            data = json.loads(raw) if raw.strip() else {}
+        except ValueError:
+            return {}                                          # accepted (2xx) but not JSON: nothing to read, nothing to resend
+        inner = data.get("result") if isinstance(data, dict) else None
+        return inner if isinstance(inner, dict) else data if isinstance(data, dict) else {}
 
     def download(self, path, limit, timeout=30):
         """The bytes at a path under the backend (a file link from /agent/candidate), at most limit of them, sent with the agent's key."""
@@ -904,8 +928,293 @@ class AppRun:
         shutil.rmtree(self.dir, ignore_errors=True)
 
 
+def permanent(exc):
+    """A refusal that sending again will not change (a 4xx other than 'too early' and 'slow down'): the report is dropped, not kept."""
+    return isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429)
+
+
+def new_session_id():
+    """One id per connection to the model: "live" and 8 hex characters. It goes to the model server as the session option session_id and to the backend with every report."""
+    return "live" + secrets.token_hex(4)
+
+
+class Outbox:
+    """What the backend could not take, kept in files on this Mac (one per request, oldest first) and sent again once it answers: turn batches, screenshots and
+    the result of a step. The backend ignores a turn it already has (same step, session and turn), so a resend never makes a duplicate. While it is down, the
+    failure is noticed once and the next tries wait a little longer each time (up to 15 s), so a step is never held up by it."""
+
+    def __init__(self, folder=OUTBOX, clock=time.time):
+        self.dir, self.clock, self.retry_at, self.fails = Path(folder), clock, 0.0, 0
+        self.lock, self.flushing, self.seq = threading.Lock(), threading.Lock(), 0
+
+    def files(self):
+        try:
+            return sorted(self.dir.glob("*.json"))
+        except OSError:
+            return []
+
+    def count(self):
+        return len(self.files())
+
+    def put(self, path, body):
+        with self.lock:
+            try:
+                self.dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+                files = self.files()
+                if len(files) >= OUTBOX_FILES:
+                    files[0].unlink(missing_ok=True)       # a backend that stays away for days: the oldest report goes first
+                self.seq += 1
+                name = self.dir / f"{time.time_ns():020d}-{self.seq:05d}.json"
+                tmp = name.with_suffix(".tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+                with os.fdopen(fd, "w") as f:
+                    json.dump({"path": path, "body": body, "at": self.clock()}, f)
+                os.replace(tmp, name)
+            except OSError as exc:
+                print("could not keep a report on this Mac:", type(exc).__name__, flush=True)
+
+    def down(self, exc):
+        if not self.fails:
+            print(f"backend not reachable ({why(exc)}): reports are kept in {self.dir} and sent when it answers", flush=True)
+        self.fails += 1
+        self.retry_at = self.clock() + min(2 * self.fails, 15)
+
+    def up(self):
+        if self.fails:
+            print("backend answers again: sending the kept reports", flush=True)
+        self.fails, self.retry_at = 0, 0.0
+
+    def prune(self):
+        """Drop what is older than OUTBOX_DAYS (a step nobody waits for any more). -> how many."""
+        old = 0
+        for f in self.files():
+            try:
+                if self.clock() - json.loads(f.read_text()).get("at", 0) > OUTBOX_DAYS * 86400:
+                    f.unlink(missing_ok=True)
+                    old += 1
+            except (OSError, ValueError):
+                f.unlink(missing_ok=True)
+        return old
+
+    def flush(self, api, on_reply=None):
+        """Send the kept reports, oldest first, until one cannot be sent. -> how many went."""
+        if self.clock() < self.retry_at or not self.flushing.acquire(blocking=False):
+            return 0
+        sent = 0
+        try:
+            for f in self.files():
+                try:
+                    item = json.loads(f.read_text())
+                except (OSError, ValueError):
+                    f.unlink(missing_ok=True)
+                    continue
+                try:
+                    reply = api.send(item["path"], item["body"])
+                except (OSError, ValueError) as exc:
+                    if permanent(exc):
+                        print(f"dropped a kept report for {item['path']}: {why(exc)}", flush=True)
+                        f.unlink(missing_ok=True)
+                        continue
+                    self.down(exc)
+                    break
+                f.unlink(missing_ok=True)
+                self.up()
+                sent += 1
+                if on_reply:
+                    on_reply(item["path"], reply)
+        finally:
+            self.flushing.release()
+        if sent:
+            print(f"sent {sent} kept report(s)", flush=True)
+        return sent
+
+    def deliver(self, api, path, body, on_reply=None):
+        """Send one report now, after the kept ones; when the backend cannot take it (or is being given a rest) keep it. -> whether it was sent."""
+        if self.clock() >= self.retry_at:
+            self.flush(api, on_reply)
+            if not self.count():
+                try:
+                    reply = api.send(path, body)
+                except (OSError, ValueError) as exc:
+                    if permanent(exc):
+                        print(f"report for {path} refused: {why(exc)}", flush=True)
+                        return False
+                    self.down(exc)
+                else:
+                    self.up()
+                    if on_reply:
+                        on_reply(path, reply)
+                    return True
+        self.put(path, body)
+        return False
+
+
+def turn_record(rec):
+    """The turn as the backend stores it, from what the model server sent the app (live/session.py, wire.ctrl(turn=...)). Its times are ms on the server's clock."""
+    text = str(rec.get("text") or "")
+    m = COMMAND.search(text)
+    base = max(rec.get("got") or 0, rec.get("p") or 0)           # when the picture the answer is for was in hand: what the Live panel measures "answers in" from
+    since = lambda v: round(v - base) if isinstance(v, (int, float)) and base and v >= base else None
+    rtt = rec.get("rtt")
+    rejected = [{"attempt": r.get("attempt"), "text": clip(str(r.get("text") or ""), 500), "why": str(r.get("why") or "")[:200]} for r in rec.get("rejected") or [] if isinstance(r, dict)]
+    return {"turn": int(rec.get("n") or 0), "attempts": int(rec.get("attempts") or 1), "command": clip(m.group(0) if m else text, 600),
+            "thought": clip(" ".join(str(rec.get("thought") or "").split()), TURN_THOUGHT), "frame": rec.get("frame"), "firstTokenMs": since(rec.get("first")),
+            "totalMs": since(rec.get("end")), "roundTripMs": round(rtt) if isinstance(rtt, (int, float)) else None, "executed": False, "repeat": 1, "rejected": rejected}
+
+
+def is_noop(turn):
+    return turn["command"].strip() == "«noop!»" and not turn["rejected"] and turn["attempts"] == 1
+
+
+class TurnReporter:
+    """Sends the turns of one Live run (one connection to the model, one session id) to the backend: a batch every TURN_SECONDS, at once for a turn that ends the
+    run or asks a person, for an error, and at the end of the run. Waiting turns (noop!) that follow each other are one turn with `repeat` = how many. A screenshot
+    (only on an error or a hand-over to a person) goes after its turn. What the backend does not take goes to the Outbox. It only pulls: the answer to a batch can ask for a stop."""
+
+    def __init__(self, api, outbox, step_id, session_id, name, on_stop=None, clock=time.time):
+        self.api, self.outbox, self.step_id, self.session_id, self.name, self.on_stop, self.clock = api, outbox, step_id, session_id, name, on_stop, clock
+        self.lock = threading.RLock()
+        self.dirty, self.tail, self.urgent, self.last = [], None, False, clock()       # turns still to send (in order), the newest turn, whether to send now, when the last batch went
+        self.seen, self.errors, self.sent, self.shots, self.rtts, self.connect_rtt = set(), set(), set(), [], [], None
+        self.unsure = []                                       # turns sent before their action line was seen
+        self.done, self.thread = threading.Event(), None
+
+    path = property(lambda self: f"/agent/steps/{self.step_id}/turns")
+
+    def start(self):
+        self.thread = threading.Thread(target=self.run, daemon=True)
+        self.thread.start()
+
+    def run(self):
+        while not self.done.wait(0.25):
+            try:
+                self.tick()
+            except Exception as exc:                           # a report that cannot be made must never end the step
+                print("turn report failed:", type(exc).__name__, exc, flush=True)
+
+    def add_json(self, text):
+        try:
+            rec = json.loads(text)
+        except ValueError:
+            return
+        if isinstance(rec, dict):
+            self.add(rec)
+
+    def add(self, rec):
+        turn = turn_record(rec)
+        with self.lock:
+            if isinstance(rec.get("rtt"), (int, float)):
+                self.rtts.append(rec["rtt"])
+            if self.tail is not None and is_noop(turn) and is_noop(self.tail):
+                self.tail["repeat"] += 1                       # waiting again: the same turn, once more
+                if not any(t is self.tail for t in self.dirty):
+                    self.dirty.append(self.tail)
+                return
+            turn["_at"] = self.clock()
+            self.tail = turn
+            self.dirty.append(turn)
+            if URGENT.search(turn["command"]):
+                self.urgent = True
+
+    def saw_action(self, n):
+        with self.lock:
+            self.seen.add(n)
+
+    def error(self, n):
+        with self.lock:
+            self.errors.add(n)
+            self.urgent = True
+
+    def shot(self, n, kind, path):
+        with self.lock:
+            self.shots.append({"turn": n, "kind": kind, "path": path, "at": self.clock()})
+            self.urgent = True
+
+    def median_rtt(self):
+        """The round trip to the model in ms: the middle one of the turns' (measured on the server), else the one of the connection."""
+        r = sorted(self.rtts)
+        return round(r[len(r) // 2]) if r else round(self.connect_rtt) if self.connect_rtt else None
+
+    def body(self, turns):
+        out = []
+        for t in turns:
+            row = {k: v for k, v in t.items() if not k.startswith("_")}
+            row["executed"] = t["turn"] in self.seen and t["turn"] not in self.errors
+            out.append(row)
+        return {"name": self.name, "sessionId": self.session_id, "turns": out}
+
+    def reply(self, path, answer):
+        if path == self.path and isinstance(answer, dict) and answer.get("stopRequested") and self.on_stop:
+            self.on_stop()
+
+    def tick(self, final=False):
+        """Send what is due. final: the run is over, everything goes now."""
+        with self.lock:
+            now = self.clock()
+            if not (final or self.urgent or now - self.last >= TURN_SECONDS):
+                return
+            ready = []
+            for t in self.dirty:
+                if not (final or self.urgent or t["turn"] in self.seen or t["turn"] in self.errors or now - t["_at"] >= READY_SECONDS):
+                    break                                      # in order: a turn waits for the ones before it (and for its action line, unless it is urgent)
+                ready.append(t)
+            batch, self.dirty = ready[:TURN_BATCH], ready[TURN_BATCH:] + self.dirty[len(ready):]
+            if final:                                          # a turn sent before its action line was seen is sent again if the line came after (the backend updates `executed`)
+                batch += [t for t in self.unsure if t["turn"] in self.seen and t["turn"] not in self.errors and not any(t is b for b in batch)]
+                self.unsure = []
+            else:
+                self.unsure += [t for t in batch if t["turn"] not in self.seen and t["turn"] not in self.errors]
+            self.sent |= {t["turn"] for t in batch}
+            shots = [s for s in self.shots if final or s["turn"] in self.sent or now - s["at"] >= 10]
+            self.shots = [s for s in self.shots if s not in shots]
+            self.last, self.urgent = now, bool(self.dirty and any(URGENT.search(t["command"]) for t in self.dirty))
+            body = self.body(batch) if batch else None
+        if body:
+            self.outbox.deliver(self.api, self.path, body, self.reply)
+        else:
+            self.outbox.flush(self.api, self.reply)            # nothing new: still the time to send what was kept
+        for s in shots:
+            self.send_shot(s)
+
+    def send_shot(self, s):
+        try:
+            data = Path(s["path"]).read_bytes()
+            Path(s["path"]).unlink(missing_ok=True)
+        except OSError:
+            return
+        if data and len(data) <= SHOT_BYTES:
+            self.outbox.deliver(self.api, f"/agent/steps/{self.step_id}/screenshots", {"name": self.name, "sessionId": self.session_id, "turn": s["turn"], "kind": s["kind"],
+                                                                                      "jpegBase64": base64.b64encode(data).decode()}, self.reply)
+
+    def spool(self):
+        """Keep what is not sent yet in the Outbox (the agent is being stopped)."""
+        with self.lock:
+            batch, self.dirty = self.dirty, []
+        if batch:
+            self.outbox.put(self.path, self.body(batch))
+
+    def close(self):
+        """The run is over: stop the thread and send everything that is left."""
+        self.done.set()
+        if self.thread and self.thread is not threading.current_thread():
+            self.thread.join(timeout=SEND_TIMEOUT + 5)
+        self.tick(final=True)
+        while self.dirty:                                      # more than one request's worth
+            self.tick(final=True)
+
+
+def with_trip(result):
+    """The result as posted: with the model's round trip and the session in its text, so the Slack message carries them."""
+    ms, sid = result.get("roundTripMs"), result.get("sessionId")
+    if not ms and not sid:
+        return result
+    note = "Model round trip " + (f"{ms} ms" if ms else "unknown") + (f", session {sid}" if sid else "")
+    text = str(result.get("text") or "")
+    return {**result, "text": (text + "\n" if text else "") + note}
+
+
 class Agent:
-    more = None                                            # the candidate's text the model may still ask for (More), for the step that is running
+    more = None                                           # the candidate's text the model may still ask for (More), for the step that is running
     def __init__(self, backend, live_bin, size, sync=True, launch="app", browser=None, apply_browser=None):
         self.api, self.live_bin, self.size, self.sync, self.launch = backend, live_bin, size, sync, launch
         self.browser = browser                                 # None: leave the desk alone around a session
@@ -916,6 +1225,21 @@ class Agent:
         self.step_id, self.proc, self.stopped = None, None, False
         self.trail = Trail()                                   # what the last steps did, for the next one
         self.reachable = None                                  # None until the first heartbeat; then whether the backend answered
+        self.outbox = Outbox()                                 # reports the backend could not take, sent again when it can
+        self.reporter = None                                   # the TurnReporter of the Live run in progress
+
+    def request_stop(self):
+        """The backend asked for a stop (in the answer to a heartbeat or to a turn report): end the Live run in progress."""
+        if self.step_id:
+            print(f"stop requested for step {self.step_id}: terminating Live", flush=True)
+            self.stopped = True
+            if self.proc and self.proc.poll() is None:
+                self.proc.terminate()
+
+    def stash(self):
+        """The agent is being stopped: the turns not yet sent are kept for the next start."""
+        if self.reporter:
+            self.reporter.spool()
 
     def heartbeats(self):
         while True:
@@ -925,10 +1249,9 @@ class Agent:
                     print(f"backend reachable: heartbeat ok as {self.api.name}" + ("" if self.reachable is None else " (recovered)"), flush=True)
                 self.reachable = True
                 if answer.get("stop") and self.step_id:
-                    print(f"stop requested for step {self.step_id}: terminating Live", flush=True)
-                    self.stopped = True
-                    if self.proc and self.proc.poll() is None:
-                        self.proc.terminate()
+                    self.request_stop()
+                if self.outbox.count():
+                    self.outbox.flush(self.api)                # what the backend missed while it was away
             except (OSError, ValueError) as exc:
                 if self.reachable is not False:
                     print("heartbeat failed:", why(exc), "(repeats are not logged until it recovers)", flush=True)
@@ -1031,7 +1354,8 @@ class Agent:
         result = {k: (scrubbed(v, scrub) if isinstance(v, (list, dict)) else scrub(v)[:REPORT_CHARS] if isinstance(v, str) else v) for k, v in result.items() if k == "text" or v != []}
         note_last_step(step, result)
         shutil.rmtree(CANDIDATE_DIR / re.sub(r"\W", "_", str(step["id"])), ignore_errors=True)       # the resume file does not outlive its step
-        self.post(f"/agent/steps/{step['id']}/complete", result, retries=5)
+        if not self.outbox.deliver(self.api, f"/agent/steps/{step['id']}/complete", with_trip(result)):
+            print(f"step {step['id']}: the result could not be sent; it is kept in {self.outbox.dir} and sent when the backend answers", flush=True)
         self.step_id = None
         print(f"step {step['id']} ({step['kind']}): {result['status']}" + (f" ({result['reason']})" if result.get("reason") else ""), flush=True)
 
@@ -1129,6 +1453,10 @@ class Agent:
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", step.get("front") or self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
+        sid, shots = new_session_id(), Path(tempfile.mkdtemp(prefix="agentshots"))
+        args += ["--options", json.dumps({"session_id": sid}), "--shots", str(shots)]      # the model server names the session by it; Live saves a picture on an error or a hand-over there
+        reporter = self.reporter = TurnReporter(self.api, self.outbox, step["id"], sid, self.api.name, self.request_stop)
+        reporter.start()
         lines, last_post, proc = [], 0.0, None
         pulse = {"at": None, "stalled": False, "blocked": None, "asked": False}  # when the latest action came (None before the first), whether it was too long ago, and whether circling() ended the run
         waited = time.time()
@@ -1165,7 +1493,24 @@ class Agent:
             try:
                 for raw in stream:
                     line = scrub(raw.rstrip())
+                    if line.startswith(("TURN ", "TURNERR ", "SHOT ")):      # the app's record of a turn, an error it met, a picture it saved: for the report, not for the output below
+                        word, _, rest = line.partition(" ")
+                        first = rest.split(" ", 1)[0]
+                        if word == "TURN":
+                            reporter.add_json(rest)
+                        elif word == "TURNERR" and first.isdigit():
+                            reporter.error(int(first))
+                        elif word == "SHOT" and first.isdigit() and len(rest.split(" ", 2)) == 3:
+                            _, kind, path = rest.split(" ", 2)
+                            reporter.shot(int(first), kind, path)
+                        continue
                     lines.append(line)
+                    trip = TRIP.match(line)
+                    if trip:
+                        reporter.connect_rtt = float(trip.group(1))
+                    seen = ACTION_N.match(line)
+                    if seen:
+                        reporter.saw_action(int(seen.group(1)))
                     if line.strip():
                         print(f"  live: {line.strip()[:160]}", flush=True)           # `agent.sh log -f` shows what Live is doing
                     if line.startswith("connected in"):
@@ -1187,12 +1532,15 @@ class Agent:
             finally:
                 watchdog.cancel()
                 ended.set()
+                reporter.close()                               # the rest of the turns go now, and what the backend does not take is kept
             kind = parse_end(lines)[0]
             print(f"step {step['id']}: Live exited with code {proc.returncode} after {time.time() - began:.0f} s; {actions} model actions, "
                   f"result {kind or 'none'}{', stop was requested' if self.stopped else ''}", flush=True)
             if actions and not kind and not self.stopped:
                 print(f"step {step['id']}: the model acted but never finished; if nothing happened on screen, check Live's permissions line above", flush=True)
             result = outcome(*parse_end(lines), self.stopped, tail_of(lines), actions, last_turns(lines), pulse["stalled"], pulse["blocked"])
+            trip = reporter.median_rtt()
+            result = {**result, "sessionId": sid, **({"roundTripMs": trip} if trip else {})}
             if result["status"] == "failed":
                 print(f"step {step['id']} output (exit {proc.returncode}):", *lines[-8:], sep="\n  ", flush=True)
         except Exception as exc:                               # whatever it is, report the step and keep the agent alive
@@ -1200,6 +1548,9 @@ class Agent:
             result = {"status": "failed", "text": f"the agent could not run the step: {type(exc).__name__}"}
         finally:
             self.proc = None
+            reporter.close()                                   # (again if Live never ran)
+            self.reporter = None
+            shutil.rmtree(shots, ignore_errors=True)
             if isinstance(proc, AppRun):
                 proc.cleanup()
         return result, scrub
@@ -1250,17 +1601,27 @@ class Agent:
         return {**step, "front": want}
 
     def post(self, path, body, retries=1):
+        if path.endswith("/events") and self.api_resting():
+            return None                                        # the backend is away: a status line is not worth holding the run up for
         for attempt in range(retries):
             try:
                 return self.api.call(path, body, 20)
             except (OSError, ValueError) as exc:
                 print(f"{path} failed:", why(exc), flush=True)
+                if not isinstance(exc, urllib.error.HTTPError):
+                    self.outbox.down(exc)
                 time.sleep(2 * (attempt + 1))
+
+    def api_resting(self):
+        return self.outbox.clock() < self.outbox.retry_at
 
     def loop(self):
         gone = work.prune()
         if gone:
             print(f"deleted {gone} old work folder(s) of uploads that never went through", flush=True)
+        old = self.outbox.prune()
+        if old or self.outbox.count():
+            print(f"{self.outbox.count()} report(s) kept on this Mac from before ({old} too old, dropped): sending them", flush=True)
         threading.Thread(target=self.heartbeats, daemon=True).start()
         delay, polls, since = 1, 0, time.time()
         while True:
@@ -1309,6 +1670,7 @@ def main():
     def terminate(*_):                                         # live/agent.sh stop: do not leave a Live run behind
         if agent.proc and agent.proc.poll() is None:
             agent.proc.terminate()
+        agent.stash()
         agent.board.clear()
         raise SystemExit(0)
 

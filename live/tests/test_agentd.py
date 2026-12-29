@@ -980,3 +980,252 @@ class WhichBrowser(unittest.TestCase):
             a.run_step(self.step(kind="clear", clear=True, all=True))
         self.assertTrue(any("close every window" in c.args[0] for c in osa.call_args_list))
         self.assertIn("Safari were closed", finished[0]["text"])
+
+
+class Report:
+    """A backend that can be switched off: what it took is kept, as the real one would keep it (a turn once per step, session and turn)."""
+    name = "mini"
+
+    def __init__(self):
+        self.up, self.posts, self.turns, self.stop, self.fail = True, [], {}, False, None
+
+    def send(self, path, body, timeout=10):
+        if not self.up:
+            raise (self.fail or ConnectionRefusedError("down"))
+        self.posts.append((path, body))
+        if path.endswith("/turns"):
+            for t in body["turns"]:
+                key = (path, body["sessionId"], t["turn"])
+                self.turns[key] = {**self.turns.get(key, t), "executed": t["executed"], "repeat": t["repeat"]}
+            return {"accepted": len(body["turns"]), "stopRequested": self.stop}
+        return {"key": "k"}
+
+
+def rec(n, text="«click!200,300»", **kw):
+    return {"n": n, "text": text, "thought": "Open the Apply form", "frame": 300 + n, "got": 1000.0, "p": 990.0, "first": 1090.0, "end": 1160.0, "rtt": 140.2, **kw}
+
+
+class ReportCase(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.now = [1000.0]
+        self.clock = lambda: self.now[0]
+        self.api = Report()
+        self.outbox = agentd.Outbox(Path(self.dir.name) / "outbox", self.clock)
+        self.stops = []
+        self.r = agentd.TurnReporter(self.api, self.outbox, "st1", "live18a3c9d2", "mac-mini", lambda: self.stops.append(1), self.clock)
+
+    def tearDown(self):
+        self.dir.cleanup()
+
+    def tick(self, seconds=2.1, **kw):
+        self.now[0] += seconds
+        self.r.tick(**kw)
+
+    def sent_turns(self):
+        return [t for p, b in self.api.posts if p.endswith("/turns") for t in b["turns"]]
+
+
+class TurnReports(ReportCase):
+    def test_session_id_is_live_and_eight_hex_characters_and_new_each_time(self):
+        a, b = agentd.new_session_id(), agentd.new_session_id()
+        self.assertRegex(a, r"^live[0-9a-f]{8}$")
+        self.assertNotEqual(a, b)
+
+    def test_the_turn_record_has_the_contract_fields_and_the_times_from_the_picture(self):
+        t = agentd.turn_record(rec(42, attempts=2, rejected=[{"attempt": 1, "text": "hello", "why": "no command"}]))
+        self.assertEqual((t["turn"], t["attempts"], t["command"], t["thought"], t["frame"]), (42, 2, "«click!200,300»", "Open the Apply form", 342))
+        self.assertEqual((t["firstTokenMs"], t["totalMs"], t["roundTripMs"], t["repeat"]), (90, 160, 140, 1))
+        self.assertEqual(t["rejected"], [{"attempt": 1, "text": "hello", "why": "no command"}])
+
+    def test_turns_go_in_one_batch_every_two_seconds_with_the_session_and_executed(self):
+        self.r.add(rec(1))
+        self.r.add(rec(2, "«type!\"hi\"»"))
+        self.r.saw_action(1)
+        self.tick(0.5)
+        self.assertEqual(self.api.posts, [])                         # not yet: two seconds have not passed
+        self.tick(2)
+        (path, body), = self.api.posts
+        self.assertEqual((path, body["sessionId"], body["name"]), ("/agent/steps/st1/turns", "live18a3c9d2", "mac-mini"))
+        self.assertEqual([(t["turn"], t["executed"]) for t in body["turns"]], [(1, True), (2, False)])   # turn 2 never showed an action line
+        self.assertFalse(any(k.startswith("_") for t in body["turns"] for k in t))
+
+    def test_waiting_turns_in_a_row_are_one_turn_with_a_repeat(self):
+        for n in (1, 2, 3, 4, 5):
+            self.r.add(rec(n, "«noop!»" if n < 5 else "«key!return»"))
+        self.r.add(rec(6, "«noop!»"))
+        self.r.add(rec(7, "«noop!»"))
+        for n in range(1, 8):
+            self.r.saw_action(n)
+        self.tick()
+        self.assertEqual([(t["turn"], t["command"], t["repeat"]) for t in self.sent_turns()], [(1, "«noop!»", 4), (5, "«key!return»", 1), (6, "«noop!»", 2)])
+
+    def test_a_wait_that_goes_on_after_it_was_sent_is_sent_again_with_the_new_count(self):
+        self.r.add(rec(1, "«noop!»"))
+        self.r.saw_action(1)
+        self.tick()
+        self.r.add(rec(2, "«noop!»"))
+        self.r.add(rec(3, "«noop!»"))
+        self.tick()
+        self.assertEqual([t["repeat"] for t in self.sent_turns()], [1, 3])
+        self.assertEqual(len(self.api.turns), 1)                     # the backend keeps one row, whose repeat was updated
+
+    def test_a_turn_that_asks_or_ends_the_run_goes_at_once_and_so_does_an_error(self):
+        self.r.add(rec(1, "«click!1,2»"))
+        self.r.add(rec(2, "«fail!\"human: a CAPTCHA\"»"))
+        self.r.saw_action(2)
+        self.tick(0.3)
+        self.assertEqual([t["turn"] for t in self.sent_turns()], [1, 2])
+        self.r.add(rec(3, "«click!5,5»"))
+        self.r.error(3)
+        self.tick(0.3)
+        self.assertEqual([(t["turn"], t["executed"]) for t in self.sent_turns()][-1], (3, False))
+
+    def test_the_end_of_the_run_sends_everything_that_is_left(self):
+        for n in range(1, 4):
+            self.r.add(rec(n))
+        self.r.close()
+        self.assertEqual([t["turn"] for t in self.sent_turns()], [1, 2, 3])
+
+    def test_a_stop_in_the_answer_stops_the_run(self):
+        self.api.stop = True
+        self.r.add(rec(1))
+        self.tick()
+        self.assertEqual(self.stops, [1])
+
+    def test_a_screenshot_goes_after_its_turn(self):
+        shot = Path(self.dir.name) / "turn-5-error.jpg"
+        shot.write_bytes(b"\xff\xd8jpeg")
+        self.r.add(rec(5))
+        self.r.error(5)
+        self.r.shot(5, "error", str(shot))
+        self.tick(0.3)
+        self.assertEqual([p for p, _ in self.api.posts], ["/agent/steps/st1/turns", "/agent/steps/st1/screenshots"])
+        body = self.api.posts[1][1]
+        self.assertEqual((body["sessionId"], body["turn"], body["kind"], body["jpegBase64"]), ("live18a3c9d2", 5, "error", "/9hqcGVn"))
+        self.assertFalse(shot.exists())
+
+    def test_the_round_trip_is_the_middle_of_the_turns_else_the_connections(self):
+        self.assertIsNone(self.r.median_rtt())
+        self.r.connect_rtt = 33.4
+        self.assertEqual(self.r.median_rtt(), 33)
+        for n, v in enumerate((100, 300, 120), 1):
+            self.r.add(rec(n, rtt=v))
+        self.assertEqual(self.r.median_rtt(), 120)
+
+    def test_the_slack_text_carries_the_round_trip_and_the_session(self):
+        out = agentd.with_trip({"status": "done", "text": "Filled in.", "roundTripMs": 140, "sessionId": "live18a3c9d2"})
+        self.assertEqual(out["text"], "Filled in.\nModel round trip 140 ms, session live18a3c9d2")
+        self.assertEqual(agentd.with_trip({"status": "done", "text": "x"}), {"status": "done", "text": "x"})
+
+    def test_request_stop_ends_the_run_in_progress_only(self):
+        a = agentd.Agent(FakeApi(), Path("live"), "1280x736")
+        a.request_stop()                                            # no step: nothing happens
+        self.assertFalse(a.stopped)
+        a.step_id, a.proc = "st1", mock.Mock(poll=lambda: None)
+        a.request_stop()
+        self.assertTrue(a.stopped)
+        a.proc.terminate.assert_called_once()
+
+
+class RunReports(ReportCase):
+    def test_a_run_reports_its_turns_under_a_new_session_and_the_result_carries_the_round_trip(self):
+        fake = Path(self.dir.name) / "Live"
+        turn = lambda n, text: "TURN " + json.dumps(rec(n, text))
+        fake.write_text("#!/bin/sh\necho 'options:' \"$@\" | grep -o 'session_id[^}]*' | sed 's/^/ARGS /' >&2\n"
+                        "echo 'connected in 80 ms, round trip 33.0 ms'\n"
+                        f"echo '{turn(1, '«click!1,2»')}'\necho '    120  1 «click!1,2»'\n"
+                        f"echo '{turn(2, '«noop!»')}'\necho '    220  2 «noop!»'\n"
+                        f"echo '{turn(3, '«noop!»')}'\necho '    320  3 «noop!»'\n"
+                        f"echo '{turn(4, '«done!\"ok\"»')}'\necho '    420  4 «done!\"ok\"»'\n")
+        fake.chmod(0o755)
+        self.api.call = lambda *a, **k: {}
+        agent = agentd.Agent(self.api, fake, "1280x736", launch="direct")
+        agent.outbox = self.outbox
+        result, _ = agent.run_live({"id": "st1", "relay": "r:1", "key": "SECRETKEY", "maxSeconds": 30, "instruction": "x", "kind": "task"})
+        self.assertEqual(result["status"], "done")
+        self.assertRegex(result["sessionId"], r"^live[0-9a-f]{8}$")
+        self.assertEqual(result["roundTripMs"], 140)                  # the middle of the turns' (140 ms each), not the connection's 33
+        turns = [t for p, b in self.api.posts if p.endswith("/turns") for t in b["turns"]]
+        self.assertEqual([(t["turn"], t["command"], t["repeat"], t["executed"]) for t in turns][:3], [(1, "«click!1,2»", 1, True), (2, "«noop!»", 2, True), (4, "«done!\"ok\"»", 1, True)])
+        self.assertEqual({b["sessionId"] for p, b in self.api.posts}, {result["sessionId"]})
+        self.assertEqual(agentd.with_trip(result)["text"], f"ok\nModel round trip 140 ms, session {result['sessionId']}")
+
+
+class BackendDown(ReportCase):
+    def test_turns_are_kept_while_the_backend_is_down_and_sent_once_without_duplicates_when_it_is_back(self):
+        self.api.up = False
+        self.r.add(rec(1))
+        self.r.add(rec(2))
+        self.tick()
+        self.assertEqual(self.api.posts, [])
+        self.assertEqual(self.outbox.count(), 1)
+        self.r.add(rec(3))
+        self.tick(20)                                                # still down
+        self.assertEqual(self.outbox.count(), 2)
+        self.api.up = True
+        self.tick(20)
+        self.assertEqual(self.outbox.count(), 0)
+        self.assertEqual(sorted(t["turn"] for t in self.sent_turns()), [1, 2, 3])
+        self.assertEqual(len(self.api.turns), 3)
+        self.tick(20)                                                # nothing is sent a second time
+        self.assertEqual(len(self.sent_turns()), 3)
+
+    def test_the_same_batch_sent_twice_does_not_make_two_rows(self):
+        self.r.add(rec(1))
+        self.r.saw_action(1)
+        body = self.r.body(self.r.dirty)
+        for _ in range(2):
+            self.api.send("/agent/steps/st1/turns", body)
+        self.assertEqual(len(self.api.turns), 1)
+
+    def test_kept_reports_survive_a_restart_and_go_in_order_before_new_ones(self):
+        self.api.up = False
+        self.outbox.deliver(self.api, "/agent/steps/st1/turns", {"sessionId": "s", "turns": [{"turn": 1, "executed": True, "repeat": 1}]})
+        self.outbox.deliver(self.api, "/agent/steps/st1/complete", {"status": "done", "text": "ok"})
+        again = agentd.Outbox(Path(self.dir.name) / "outbox", self.clock)          # the agent started again
+        self.assertEqual(again.count(), 2)
+        self.api.up = True
+        self.assertTrue(again.deliver(self.api, "/agent/steps/st2/complete", {"status": "done", "text": "next"}))
+        self.assertEqual([p for p, _ in self.api.posts], ["/agent/steps/st1/turns", "/agent/steps/st1/complete", "/agent/steps/st2/complete"])
+        self.assertEqual(again.count(), 0)
+
+    def test_the_result_of_a_step_is_kept_when_the_backend_is_down(self):
+        self.api.up = False
+        self.assertFalse(self.outbox.deliver(self.api, "/agent/steps/st1/complete", {"status": "done", "text": "ok"}))
+        self.assertEqual(self.outbox.count(), 1)
+        self.api.up = True
+        self.now[0] += 30
+        self.assertEqual(self.outbox.flush(self.api), 1)
+        self.assertEqual(self.api.posts[0][1]["text"], "ok")
+
+    def test_a_refusal_that_will_not_change_is_dropped_but_a_busy_server_is_waited_for(self):
+        self.api.up, self.api.fail = False, agentd.urllib.error.HTTPError("u", 404, "no", {}, None)
+        self.assertFalse(self.outbox.deliver(self.api, "/agent/steps/st1/turns", {"turns": []}))
+        self.assertEqual(self.outbox.count(), 0)
+        self.api.fail = agentd.urllib.error.HTTPError("u", 503, "busy", {}, None)
+        self.outbox.deliver(self.api, "/agent/steps/st1/turns", {"turns": []})
+        self.assertEqual(self.outbox.count(), 1)
+
+    def test_what_is_not_sent_yet_is_kept_when_the_agent_is_stopped(self):
+        self.r.add(rec(1))
+        self.r.spool()
+        self.assertEqual(self.outbox.count(), 1)
+
+    def test_old_reports_are_dropped(self):
+        self.outbox.put("/agent/steps/st1/complete", {"status": "done"})
+        self.now[0] += 4 * 86400
+        self.assertEqual(self.outbox.prune(), 1)
+        self.assertEqual(self.outbox.count(), 0)
+
+    def test_a_step_keeps_working_with_the_backend_off_for_a_minute(self):
+        self.api.up = False
+        for second in range(60):
+            self.r.add(rec(second + 1, "«noop!»" if second % 2 else "«click!1,1»"))
+            self.tick(1)
+        self.assertLess(self.outbox.count(), 60)                     # tries slowed down: the batches are not one a second
+        self.api.up = True
+        self.now[0] += 30
+        self.r.close()
+        self.assertEqual(sorted({k[2] for k in self.api.turns}), list(range(1, 61)))
+        self.assertEqual(self.outbox.count(), 0)

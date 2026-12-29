@@ -55,7 +55,7 @@ if modal.is_local() and DEEPSEEK:
     for name in DEEPSEEK_FILES:
         image = image.add_local_file(str(ROOT / name), "/live/" + name)
 if modal.is_local():
-    for name in ("server.py", "wire.py", "session.py", "ears.py", "prompt.txt"):
+    for name in ("server.py", "wire.py", "session.py", "logship.py", "ears.py", "prompt.txt"):
         image = image.add_local_file(str(HERE / name), "/live/" + name)
     for name in ("engine.py", "live.py", "server.py", "stream.py", "author.py"):
         image = image.add_local_file(str(ROOT / "asr/x2" / name), "/asr/x2/" + name)
@@ -125,7 +125,7 @@ def session_options(initial, control):
 LAUNCH_OPTIONS = json.dumps(launch_options()) if modal.is_local() else "{}"     # for `host`: the launch settings travel with the deployed app
 WORKER = {**v1.B300, "max_containers": None, "volumes": VOLUMES,
           "region": None if os.environ.get("WHICH") in ("none", "any") else os.environ.get("WHICH", "us-east").split(","), "timeout": 4 * 3600,       # WHICH=none: no region, so no price multiplier (1.15x for "us", 1.75x for "us-east")
-          "single_use_containers": True, "secrets": [modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR, "LIVE_OPTIONS": LAUNCH_OPTIONS, "VENUS_SPEC": os.environ.get("VENUS_SPEC", "1")})]}
+          "single_use_containers": True, "secrets": [modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR, "LIVE_OPTIONS": LAUNCH_OPTIONS, "VENUS_SPEC": os.environ.get("VENUS_SPEC", "1"), **{k: os.environ[k] for k in ("LIVE_LOG_URL", "LIVE_LOG_KEY") if os.environ.get(k)}})]}
 
 
 @app.function(**WORKER)
@@ -170,19 +170,20 @@ def server_events(run_id, k, hours, idle=20, key=""):
     if v1.CACHE.exists(): subprocess.run(f"mkdir -p /root/.cache && tar -xzf {v1.CACHE} -C /root/.cache", shell=True)
     if hasattr(v1, "setup"): v1.setup()
     subprocess.run("cp -r /live /tmp/live", shell=True, check=True)
+    sys.path.insert(0, "/tmp/live"); import logship; shipper = logship.start()                  # session logs to the backend: its own process, off without LIVE_LOG_URL/LIVE_LOG_KEY
     model_dir = v1.serving_dir(processor) if processor else v1.serving_dir()
     log = open(run / "server.log", "w"); p = subprocess.Popen([v1.PY, "/tmp/live/server.py", str(run), "--model", model_dir, *a], env=e, stdout=log, stderr=subprocess.STDOUT); tail = lambda n: "\n".join(x[:300] for x in (run / "server.log").read_text(errors="replace").splitlines()[-n:])
     with modal.forward(9000, unencrypted=True) as t:
         yield dict(relay="%s:%d" % t.tcp_socket, gpu=v1.GPU); t0 = time.time(); verdict = None
         while verdict is None and time.time() - t0 < 120: verdict = box.get(f"{run_id}/{k}"); time.sleep(.1)
-        if not verdict: p.kill(); return
+        if not verdict: p.kill(); logship.stop(shipper); return
         (run / "go").touch()
         seen, sent, ver, last_log, beat = False, 0, None, None, 0
         while time.time() - t0 < hours * 3600:
             time.sleep(.5)
             if time.time() - beat > 5: beat = time.time(); box[f"{run_id}/beat"] = beat        # (how the wake endpoint tells a running server from a lost one)
             if p.poll() is not None:
-                died = tail(400); print("the server died:\n" + died, flush=True)      # (the root cause is far above the last lines: the traceback is of the engine's parent)
+                logship.stop(shipper); died = tail(400); print("the server died:\n" + died, flush=True)      # (the root cause is far above the last lines: the traceback is of the engine's parent)
                 yield dict(error="the server died:\n" + died); return
             if not seen and (run / "ready").exists():
                 seen = True; yield dict(ready=float((run / "ready").read_text()), log=tail(12))
@@ -205,7 +206,7 @@ def server_events(run_id, k, hours, idle=20, key=""):
                         publish(x, text)
                 publish(run / "options.json", json.dumps(session_options(opts, c)))
             if c.get("log") and c["log"] != last_log: last_log = c["log"]; yield dict(log=tail(60))
-        p.terminate(); yield dict(stopped=True)
+        p.terminate(); logship.stop(shipper); yield dict(stopped=True)
 
 
 def events(d):

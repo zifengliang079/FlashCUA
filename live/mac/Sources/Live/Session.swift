@@ -15,7 +15,7 @@ final class Session {
     private var acts: [UInt32: Act] = [:], order: UInt32 = 1
     private let lock = NSLock()
     private(set) var log: [[String: Any]] = [], offset = 0.0, bestRtt = Double.infinity
-    var onAction: ((UInt32, String, Bool) -> Void)?, onTurn: (([String: Any]) -> Void)?, onClosed: (() -> Void)?
+    var onAction: ((UInt32, String, Bool) -> Void)?, onTurn: (([String: Any]) -> Void)?, onError: ((UInt32, String) -> Void)?, onClosed: (() -> Void)?
     private var sentAt: [UInt32: Double] = [:], sentT = -1e9, sentActed: UInt32 = .max
     /// ms between looks at the screen. A look that finds nothing new sends nothing, unless the last picture is 100 ms old or an action was finished since.
     nonisolated(unsafe) static var every = 100.0
@@ -77,7 +77,7 @@ final class Session {
             var a = had ?? { var a = Act(); a.rec = ["n": n, "frame": frame, "first": t, "t": sent, "steps": [[String: Any]]()]; return a }()
             if text.count > a.used {
                 let steps = a.reader.feed(text.dropFirst(a.used)); a.used = text.count
-                for s in steps { if a.bad { continue }; if let e = Hands.problem(s) { a.bad = true /* what follows builds on it */; ctrl(["error": e, "act": Int(n)]); note(["error": e, "of": Int(n)]); continue }; hands.run(s) { done in self.ctrl(["did": Int(n), "got": t, "done": done]); self.lock.lock(); if var r = self.acts[n]?.rec["steps"] as? [[String: Any]] { r.append(["step": "\(s)", "got": t, "done": done]); self.acts[n]?.rec["steps"] = r }; self.lock.unlock() } }
+                for s in steps { if a.bad { continue }; if let e = Hands.problem(s) { a.bad = true /* what follows builds on it */; ctrl(["error": e, "act": Int(n)]); note(["error": e, "of": Int(n)]); onError?(n, e); continue }; hands.run(s) { done in self.ctrl(["did": Int(n), "got": t, "done": done]); self.lock.lock(); if var r = self.acts[n]?.rec["steps"] as? [[String: Any]] { r.append(["step": "\(s)", "got": t, "done": done]); self.acts[n]?.rec["steps"] = r }; self.lock.unlock() } }
                 a.rec["text"] = text
             }
             if text.count > (had?.used ?? 0) || (fin && !a.final) { onAction?(n, text, fin) }
