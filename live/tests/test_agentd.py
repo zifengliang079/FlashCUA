@@ -55,7 +55,7 @@ class Outcome(unittest.TestCase):
         self.assertEqual(agentd.outcome("fail", "human: x", True)["status"], "stopped")
 
     def test_reasons(self):
-        for text, want in [("a reCAPTCHA", "captcha"), ("needs a login", "login"), ("two-factor code", "login"), ("I do not understand this screen", "confusing"), ("whatever", "other")]:
+        for text, want in [("a reCAPTCHA", "captcha"), ("needs a login", "login"), ("two-factor code", "login"), ("I do not understand this screen", "confusing"), ("invalid format", "format"), ("whatever", "other")]:
             self.assertEqual(agentd.reason_of(text), want, text)
 
 

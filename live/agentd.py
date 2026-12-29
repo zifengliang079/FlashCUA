@@ -81,7 +81,7 @@ TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS|OPTIONAL)\s*:\s*", re.I)
 FIELD = re.compile(r"^(?P<label>.+?)\s*\[(?P<kind>[A-Za-z ]{2,20}?)(?:\s*:\s*(?P<detail>[^\]]*))?\]\s*$")      # a form field the model left: "Pronouns [select: he/him, she/her]"
 FIELD_LIMIT, FIELD_LABEL, FIELD_DETAIL = 40, 150, 1500      # the detail holds a choice field's options: a list of states is about 700 characters, and an option cut off is an option the form never offers
 REASONS = [("captcha", ("captcha", "not a robot", "robot")), ("login", ("log in", "login", "sign in", "password", "2fa", "two-factor", "verification code")),
-           ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus"))]
+           ("stuck", ("stuck", "no progress")), ("confusing", ("understand", "unclear", "confus")), ("format", ("invalid format",))]
 
 BROWSERS = ["Google Chrome"]                          # the only browser the agent quits (and opens); LIVE_BROWSER names another
 APPLY_BROWSER = "Safari"                               # the browser that fills application forms (LIVE_APPLY_BROWSER; "off" = use the search browser): never quit, never minimized by the desk reset
@@ -407,7 +407,7 @@ def scrubbed(value, scrub):
 
 
 def reason_of(text):
-    """Why a person is needed, as one word the backend can show: captcha, login, stuck, confusing, other."""
+    """Why a person is needed, as one word the backend can show: captcha, login, stuck, confusing, format, other."""
     low = text.lower()
     return next((name for name, words in REASONS if any(w in low for w in words)), "other")
 
