@@ -125,7 +125,7 @@ def session_options(initial, control):
 LAUNCH_OPTIONS = json.dumps(launch_options()) if modal.is_local() else "{}"     # for `host`: the launch settings travel with the deployed app
 WORKER = {**v1.B300, "max_containers": None, "volumes": VOLUMES,
           "region": None if os.environ.get("WHICH") in ("none", "any") else os.environ.get("WHICH", "us-east").split(","), "timeout": 4 * 3600,       # WHICH=none: no region, so no price multiplier (1.15x for "us", 1.75x for "us-east")
-          "single_use_containers": True, "secrets": [modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR, "LIVE_OPTIONS": LAUNCH_OPTIONS, "VENUS_SPEC": os.environ.get("VENUS_SPEC", "1"), **{k: os.environ[k] for k in ("LIVE_LOG_URL", "LIVE_LOG_KEY") if os.environ.get(k)}})]}
+          "single_use_containers": True, "secrets": [modal.Secret.from_dict({"LIVE_KEY": os.environ.get("LIVE_KEY", ""), "LIVE_ASR": ASR, "LIVE_OPTIONS": LAUNCH_OPTIONS, "VENUS_SPEC": os.environ.get("VENUS_SPEC", "1"), "LIVE_MODEL": os.environ.get("LIVE_MODEL", "qwen4"), **{k: os.environ[k] for k in ("LIVE_LOG_URL", "LIVE_LOG_KEY") if os.environ.get(k)}})]}
 
 
 @app.function(**WORKER)

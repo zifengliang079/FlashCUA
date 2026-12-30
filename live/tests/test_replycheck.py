@@ -69,3 +69,14 @@ class Retry(unittest.TestCase):
 
 
 if __name__ == "__main__": unittest.main()
+
+
+class FormatReminder(unittest.TestCase):
+    def test_the_reminder_holds_the_whole_format(self):
+        for w in ("ONE command", "«click!X,Y»", "«key!cmd,l»", "«key!return»", "«noop!»", "«done!", "«fail!", "Never join commands"):
+            self.assertIn(w, rc.REMINDER)
+
+    def test_the_commands_it_shows_are_valid(self):
+        for c in ("«click!1,2»", "«type!\"text\"»", "«key!ctrl,l»", "«key!return»", "«scroll!-3»", "«noop!»", "«done!\"x\"»", "«fail!\"x\"»"):
+            self.assertIsNone(rc.check(c), c)
+

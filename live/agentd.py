@@ -36,6 +36,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import replycheck                                           # AH-604: the answer format, added to every step's instruction
 import secretspan                                            # AH-604: turns that hold a one-time code are reported by number and time only
 import work                                                  # AH-601: a step of many small browser units, run here and uploaded once
 
@@ -69,6 +70,7 @@ LOOP_TURNS, LOOP_PAIRS, LOOP_SIMILAR = 10, 7, 0.5       # the last 10 turns: whe
 CHALLENGE_TURNS = 5                                    # ... or when this many of them talk about a human check (CAPTCHA) it cannot pass
 CHALLENGE = re.compile(r"captcha|not a robot|human verification|verify (?:that )?you(?:'re| are) (?:a )?human|security check", re.I)
 ASK_SECONDS = 20                                       # after answer! (the model speaking to a person who is not there), this long without a new action ends the run
+FAIL_GRACE = 3                                        # Live ends itself after a done! but not after a fail!: this long after a fail! (its result is kept) the agent ends it
 STALL_SECONDS = 90                                     # after the first action, this long without a new one counts as stuck
 STUCK_ACTIONS = 3                                      # a run that ends without a result after this many actions is stuck, not a plain failure
 TRAIL_LIFE = {"outcome": 4, "result": 2, "task": 2, "actions": 1, "flags": 3}     # how many steps later each part of a step's record is still kept (it is forgotten after the longest)
@@ -137,6 +139,11 @@ class Backend:
         req = urllib.request.Request(self.url + path, headers={"Authorization": "Bearer " + self.key})
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.read(limit)
+
+
+def is_fail(action):
+    """True for an action line that is a fail!"..." (the run is over: Live does not end itself after it as it does after a done!)."""
+    return "«fail!" in action
 
 
 def parse_end(lines):
@@ -823,7 +830,7 @@ def build_instruction(step, guide=True, device=True, browser=None):
     if step.get("context") and not looks_for_jobs(step["instruction"]):
         parts.append(FORM_REPORT)
     if guide:
-        parts.append(GUIDE + (GUIDE_DEFER if step.get("mode") == "defer" else "") + " " + secretspan.GUIDE)
+        parts.append(GUIDE + (GUIDE_DEFER if step.get("mode") == "defer" else "") + " " + secretspan.GUIDE + " " + replycheck.FORMAT)
     if step.get("trail"):
         parts.append("Steps before this one on this screen, newest first (the older, the shorter; the page may have changed since, so trust the screen over this): " + step["trail"])
     if step.get("previous"):
@@ -1532,6 +1539,9 @@ class Agent:
                     if m:
                         pulse["at"] = time.time()
                         pulse["asked"] = "«answer!" in m.group(1)
+                        if is_fail(m.group(1)) and not pulse.get("ending"):
+                            pulse["ending"] = True
+                            threading.Timer(FAIL_GRACE, lambda: proc.poll() is None and proc.terminate()).start()
                         if actions >= LOOP_TURNS and actions % 2 == 0 and not pulse["blocked"]:
                             pulse["blocked"] = circling(lines)
                             if pulse["blocked"]:

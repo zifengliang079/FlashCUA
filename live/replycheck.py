@@ -2,8 +2,9 @@
 ask again in the same turn, twice at most (1: the newest screenshot and a short reminder of the form; 2: no thinking, the reply starts with «), then stop the step for a person."""
 import ril
 
-REMINDER = ("Your last answer was not exactly one command, so nothing was carried out. Answer with one command between « and », for example «click!200,300». "
-            "If the task is finished, answer «done!\"what you did or found\"».")
+FORMAT = ("Every answer is exactly ONE command between « and », and nothing else: no plan, no explanation, no list. Commands: «click!X,Y», «type!\"text\"», «key!ctrl,l» (key names separated by commas), «key!return», «scroll!-3», «noop!», "
+          "«done!\"what you did or found\"», «fail!\"why\"». Never join commands with commas, > or new lines: to open the address bar, type, and press Return, answer «key!cmd,l», then «type!\"text\"», then «key!return», one in each answer.")
+REMINDER = "Your last answer was not exactly one command, so nothing was carried out. " + FORMAT
 HUMAN = '«fail!"human: invalid format"»'            # (the Mac's words for a step that needs a person: fail!"human: ...")
 RETRIES = 2
 

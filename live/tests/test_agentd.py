@@ -75,7 +75,11 @@ class Instruction(unittest.TestCase):
         text = agentd.build_instruction({**self.step, "context": {"name": "Ana"}, "sources": ["bing.com"], "previous": "x" * 5000})
         self.assertIn("name: Ana", text)
         self.assertIn("bing.com", text)
-        self.assertLess(text.count("x"), agentd.HISTORY_LIMIT + 1)
+        base = agentd.build_instruction({**self.step, "context": {"name": "Ana"}, "sources": ["bing.com"]}).count("x")    # (the x of the other words)
+        self.assertLess(text.count("x") - base, agentd.HISTORY_LIMIT + 1)
+
+    def test_every_instruction_holds_the_answer_format(self):
+        self.assertIn("exactly ONE command", agentd.build_instruction(self.step))
 
     def test_guide_can_be_left_out(self):
         self.assertEqual(agentd.build_instruction(self.step, guide=False, device=False), "Fill in the form")
@@ -1252,3 +1256,17 @@ class BackendDown(ReportCase):
         self.r.close()
         self.assertEqual(sorted({k[2] for k in self.api.turns}), list(range(1, 61)))
         self.assertEqual(self.outbox.count(), 0)
+
+
+class FailEndsTheRun(unittest.TestCase):
+    def test_a_fail_line_is_told_from_the_others(self):
+        self.assertTrue(agentd.is_fail('«fail!"human: invalid format"»'))
+        self.assertFalse(agentd.is_fail('«click!200,300»'))
+        self.assertFalse(agentd.is_fail('«done!"it failed to load, so I used another page"»'))
+
+    def test_a_fail_that_ended_the_run_is_not_reported_as_stuck(self):
+        lines = ['   4849  3 «fail!"human: invalid format"»']
+        kind, text = agentd.parse_end(lines)
+        out = agentd.outcome(kind, text, False, "", 2, ["x"], False, None)
+        self.assertEqual((out["status"], out.get("reason")), ("needs_human", "format"))
+
