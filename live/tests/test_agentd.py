@@ -1288,3 +1288,13 @@ class InjectedReplies(unittest.TestCase):
             self.assertEqual(agentd.test_options(), {})
             f.write_text("{not json"); self.assertEqual(agentd.test_options(), {})
 
+
+class ResultWithQuotes(unittest.TestCase):
+    def test_a_text_with_an_unescaped_quote_is_kept_whole(self):
+        kind, text = agentd.parse_end(['   1234  6 «done!"The page title is "Google" — https://www.google.com loaded."»'])
+        self.assertEqual((kind, text), ("done", 'The page title is "Google" — https://www.google.com loaded.'))
+
+    def test_an_escaped_text_and_a_following_line_are_unchanged(self):
+        kind, text = agentd.parse_end(['   1234  6 «done!"The page title is \\"Google\\"."»', "live: finished"])
+        self.assertEqual((kind, text), ("done", 'The page title is "Google".'))
+

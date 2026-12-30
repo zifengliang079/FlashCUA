@@ -158,10 +158,15 @@ def parse_end(lines):
         return None, ""
     if found.re is END_BARE:
         return found.group(1), found.group(2).strip()
+    raw = found.group(2)
+    if not re.match(r"[ \t]*(»|\n|$)", whole[found.end():]):         # a quote inside the text, not escaped, ended it early: it goes on to the quote before the closing »
+        end = whole.find('"»', found.end())
+        if end != -1:
+            return found.group(1), whole[found.start(2):end].replace('\\"', '"')
     try:
-        text = json.loads('"' + found.group(2) + '"', strict=False)
+        text = json.loads('"' + raw + '"', strict=False)
     except ValueError:
-        text = found.group(2)
+        text = raw
     return found.group(1), text
 
 

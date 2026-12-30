@@ -3,16 +3,19 @@ ask again in the same turn, twice at most (1: the newest screenshot and a short 
 import ril
 
 FORMAT = ("Every answer is exactly ONE command between « and », and nothing else: no plan, no explanation, no list. Commands: «click!X,Y», «type!\"text\"», «key!ctrl,l» (key names separated by commas), «key!return», «scroll!-3», «noop!», "
-          "«done!\"what you did or found\"», «fail!\"why\"». Never join commands with commas, > or new lines: to open the address bar, type, and press Return, answer «key!cmd,l», then «type!\"text\"», then «key!return», one in each answer.")
+          "«done!\"what you did or found\"», «fail!\"why\"». A quote inside a text is written \\\" (a backslash before it): «done!\"The title is \\\"Google\\\"\"». Never join commands with commas, > or new lines: to open the address bar, type, and press Return, answer «key!cmd,l», then «type!\"text\"», then «key!return», one in each answer.")
 REMINDER = "Your last answer was not exactly one command, so nothing was carried out. " + FORMAT
 HUMAN = '«fail!"human: invalid format"»'            # (the Mac's words for a step that needs a person: fail!"human: ...")
 RETRIES = 2
+TEXTS = ("done", "fail", "answer")                          # (events whose only argument is a sentence)
 
 
 def check(reply):
     """-> None if valid, else why in a few words. `reply`: the model's text, or the program found in it; prose around the command is ignored."""
     reply = reply or ""; steps = ril.Reader().feed(reply)                                  # (typed text is a step of its own, and the reader gives no event for the type! that holds it)
     if not steps: return "no command" if "«" not in reply or not reply.strip() else "empty command"
+    if len(steps) == 1 and steps[0][0] == "event" and steps[0][1] in TEXTS and len(steps[0][2]) > 1:   # (a quote inside the text ended it: the rest, and the word between, would be lost)
+        return f'{steps[0][1]}! takes one text: write a quote inside it as \\" (a backslash before it)'
     return "more than one command" if len(steps) > 1 else ril.problem(steps[0])         # (type!"a">type!"b" is two text steps)
 
 

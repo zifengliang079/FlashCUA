@@ -80,3 +80,16 @@ class FormatReminder(unittest.TestCase):
         for c in ("«click!1,2»", "«type!\"text\"»", "«key!ctrl,l»", "«key!return»", "«scroll!-3»", "«noop!»", "«done!\"x\"»", "«fail!\"x\"»"):
             self.assertIsNone(rc.check(c), c)
 
+
+class QuotesInsideAText(unittest.TestCase):
+    def test_a_done_with_an_unescaped_quote_inside_is_rejected(self):
+        why = rc.check('«done!"The page title is "Google" — https://www.google.com loaded."»')
+        self.assertIn("done!", why); self.assertIn('\\"', why)
+
+    def test_the_same_text_with_the_quotes_escaped_is_fine(self):
+        self.assertIsNone(rc.check('«done!"The page title is \\"Google\\" ok."»'))
+        self.assertIsNone(rc.check('«fail!"human: login"»')); self.assertIsNone(rc.check('«answer!"42"»'))
+
+    def test_a_note_with_a_place_and_a_text_is_still_fine(self):
+        self.assertIsNone(rc.check('«note!10,20,"look here"»'))
+
