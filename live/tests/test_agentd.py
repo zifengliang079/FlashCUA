@@ -1,5 +1,6 @@
 """python3 -m unittest live/tests/test_agentd.py   (what agentd reports when a run needs a person)"""
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -1269,4 +1270,21 @@ class FailEndsTheRun(unittest.TestCase):
         kind, text = agentd.parse_end(lines)
         out = agentd.outcome(kind, text, False, "", 2, ["x"], False, None)
         self.assertEqual((out["status"], out.get("reason")), ("needs_human", "format"))
+
+
+class InjectedReplies(unittest.TestCase):
+    def test_the_file_is_read_once_and_renamed(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp()); f = d / "inject.json"; f.write_text(json.dumps(["a plain sentence", "«clik!1,2»"]))
+        with mock.patch.dict(os.environ, {"LIVE_INJECT": str(f)}):
+            self.assertEqual(agentd.test_options(), {"inject_replies": ["a plain sentence", "«clik!1,2»"]})
+            self.assertFalse(f.exists()); self.assertTrue((d / "inject.used.json").exists())
+            self.assertEqual(agentd.test_options(), {})
+
+    def test_no_file_or_a_bad_file_adds_nothing(self):
+        import tempfile
+        d = Path(tempfile.mkdtemp()); f = d / "inject.json"
+        with mock.patch.dict(os.environ, {"LIVE_INJECT": str(f)}):
+            self.assertEqual(agentd.test_options(), {})
+            f.write_text("{not json"); self.assertEqual(agentd.test_options(), {})
 

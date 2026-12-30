@@ -941,6 +941,17 @@ def permanent(exc):
     return isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500 and exc.code not in (408, 429)
 
 
+def test_options():
+    """Test only (AH-604-6): ~/live/inject.json, a JSON list of replies, makes the model server answer the first turn with them instead of the model. Used once: the file is renamed to inject.used.json."""
+    f = Path(os.environ.get("LIVE_INJECT", str(Path.home() / "live" / "inject.json")))
+    try:
+        replies = json.loads(f.read_text())
+        f.rename(f.with_suffix(".used.json"))
+    except (OSError, ValueError):
+        return {}
+    return {"inject_replies": [str(r) for r in replies][:6]} if isinstance(replies, list) else {}
+
+
 def new_session_id():
     """One id per connection to the model: "live" and 8 hex characters. It goes to the model server as the session option session_id and to the backend with every report."""
     return "live" + secrets.token_hex(4)
@@ -1469,7 +1480,7 @@ class Agent:
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", step.get("front") or self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
         sid, shots = new_session_id(), Path(tempfile.mkdtemp(prefix="agentshots"))
-        args += ["--options", json.dumps({"session_id": sid}), "--shots", str(shots)]      # the model server names the session by it; Live saves a picture on an error or a hand-over there
+        args += ["--options", json.dumps({"session_id": sid, **test_options()}), "--shots", str(shots)]      # the model server names the session by it; Live saves a picture on an error or a hand-over there
         reporter = self.reporter = TurnReporter(self.api, self.outbox, step["id"], sid, self.api.name, self.request_stop)
         reporter.start()
         lines, last_post, proc = [], 0.0, None

@@ -9,10 +9,11 @@ import json
 import re
 import threading
 import time
+import types
 import zlib
 from pathlib import Path
 
-import torch
+import torch  # type: ignore[import-not-found]
 
 import replycheck
 import logship
@@ -261,7 +262,7 @@ class Frames:
     """Received frames as the engine's image items, without the image processor: every frame is the first one's item with other pixels."""
 
     def __init__(self, engine):
-        from vllm.multimodal.media import image as mi
+        from vllm.multimodal.media import image as mi  # type: ignore[import-not-found]
         vocab = engine.renderer.get_tokenizer().get_vocab(); self.engine, self.mi, self.items = engine, mi, {}; self.glimmer = "<|patch|>" in vocab     # Muse Glimmer 1.5: its own format and defaults
         self.inkling = "<|content_image|>" in vocab and "<|content_model_end_sampling|>" in vocab                                                 # Inkling 2: 40-pixel patches, one token each
         self.deepseek = "<｜deepseek_image｜>" in vocab                                                                                         # DeepSeek V4.1: 14-pixel ViT patches, 3x3 of them one token
@@ -297,7 +298,7 @@ class Frames:
 
 def ds_geometry(w, h, n_h, n_w, dtype):
     """Where DeepSeek V4.1's processor puts a w x h picture in its n_h x n_w patch grid: ImageOps.pad (scaled to fit, centered, gray 127 around)."""
-    from PIL import Image, ImageOps
+    from PIL import Image, ImageOps  # type: ignore[import-not-found]
     gw, gh = n_w * 14, n_h * 14; rw, rh = ImageOps.contain(Image.new("RGB", (w, h)), (gw, gh)).size
     return gh, gw, rh, rw, (round((gh - rh) * 0.5) if rw == gw else 0), (round((gw - rw) * 0.5) if rw != gw else 0), dtype
 
@@ -315,7 +316,7 @@ def ds_patches(raw, w, h, gh, gw, rh, rw, oy, ox, dtype):
 
 @dataclasses.dataclass
 class Frame:
-    n: int; t: float; w: int; h: int; acted: int; ident: str; item: object; at: float; view: int = 0; pointer: tuple = None; sent: bool = False; raw: object = None
+    n: int; t: float; w: int; h: int; acted: int; ident: str; item: object; at: float; view: int = 0; pointer: tuple | None = None; sent: bool = False; raw: object = None
 
 
 @dataclasses.dataclass
@@ -402,6 +403,7 @@ class Session:
     def __init__(self, engine, link, frames, o):
         self.engine, self.link, self.frames, self.o, self.loop = engine, link, frames, o, asyncio.get_running_loop()
         self.ctx = self.context_type(frames)
+        self.inject = [str(x) for x in (o.get("inject_replies") or [])][:6]            # (test only, AH-604-6: the first replies of the session are these instead of the model's; the check, the retries and the log are the real ones)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.sid = None; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
@@ -517,7 +519,7 @@ class Session:
         if self.held is None: return
         f, raw = self.held; self.held = None
         if "image_grid_thw" not in f.item: return                                         # (pre-encoding is Qwen's: its vision tower in the engine's own process)
-        from vllm import rt_frame_hints as hints
+        from vllm import rt_frame_hints as hints  # type: ignore[import-not-found]
         grid = f.item["image_grid_thw"].data.view(-1).tolist(); f.v = now(); hints.preencode_sender(raw, (f.w, f.h), (grid[1], grid[2]), f.ident)
 
     def _say(self, t, t_mac, text): self.said.append(text.strip()); self.sentences.append((t, t_mac)); self.resting = False; self.hold = 0; self.wake.set()
@@ -606,10 +608,16 @@ class Session:
             async for _ in self._request(ids[:seen], at, 1): pass
         finally: self.busy = False; self._see()
 
+    async def _canned(self, reply, forced=False):
+        """A reply made up for a test, in the shape the engine gives one: after the prompt's own «, when the prompt ends with one (forced, or no thinking), and after the thinking otherwise."""
+        c = self.ctx
+        if forced or (c.effort == "off" and c.lead): reply = reply.removeprefix("«")
+        yield types.SimpleNamespace(outputs=[types.SimpleNamespace(text=reply if forced or c.effort == "off" else c.mark + reply, token_ids=[])], finished=True, num_cached_tokens=None)
+
     def _request(self, ids, at, max_tokens, *, keep_special=False, keep_pixels=False):
-        from vllm.inputs.engine import mm_input
-        from vllm.multimodal.inputs import MultiModalKwargsItems
-        from vllm.sampling_params import RequestOutputKind, SamplingParams
+        from vllm.inputs.engine import mm_input  # type: ignore[import-not-found]
+        from vllm.multimodal.inputs import MultiModalKwargsItems  # type: ignore[import-not-found]
+        from vllm.sampling_params import RequestOutputKind, SamplingParams  # type: ignore[import-not-found]
         self.nreq += 1
         sp = SamplingParams(**self.sample, logit_bias=self.never, max_tokens=max_tokens,
                             output_kind=RequestOutputKind.DELTA, skip_special_tokens=self.skip_special_tokens and not keep_special)      # (Inkling: its reply's parts are told apart by special tokens)
@@ -617,7 +625,7 @@ class Session:
             items = [None if f.sent else f.item for _, f in at]; pl = [dataclasses.replace(self.frames.template(f.w, f.h)[2], offset=o) for o, f in at]
             p = mm_input(ids, MultiModalKwargsItems({"image": items}), {"image": [f.ident for _, f in at]}, {"image": pl})
         else:
-            from vllm.inputs.engine import tokens_input
+            from vllm.inputs.engine import tokens_input  # type: ignore[import-not-found]
             p = tokens_input(ids)
         for _, f in at:
             if f.sent and not keep_pixels and not self.o.get("dump", True): f.item = None                             # (the engine has it: the pixels need not be kept for as long as the conversation)
@@ -670,7 +678,7 @@ class Session:
     async def _generate_turn(self, f, say, heard, small, t_turn):
         c, redo, attempt, rejected, hint, forced, halted = self.ctx, 0, 1, [], "", False, False             # (a reply that is not exactly one command is asked for again, in this turn: replycheck)
         while True:
-            t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, (stamp + hint).strip()); ids = self._forced(ids) if forced else ids; gen = self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
+            t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, (stamp + hint).strip()); ids = self._forced(ids) if forced else ids; test_reply = bool(self.inject); gen = self._canned(self.inject.pop(0), forced) if test_reply else self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
             async for out in gen:
                 if not t_first:
                     if self.said: say = " ".join([say, *self.said]).strip(); heard += self.sentences; self.said.clear(); self.sentences.clear(); again = True; break
@@ -682,7 +690,7 @@ class Session:
             if not again:
                 why = None if self.stopped else replycheck.check(act[3])                           # (the program found in the answer: a few characters, once per answer)
                 if why is None: break
-                rejected.append(dict(attempt=attempt, text=((("«" if forced else c.lead) + text if c.effort == "off" or forced else text.partition(c.mark)[2]) or text)[:600], why=why))
+                rejected.append(dict(attempt=attempt, text=((("«" if forced else c.lead) + text if c.effort == "off" or forced else text.partition(c.mark)[2]) or text)[:600], why=why, **({"test": True} if test_reply else {})))
                 act[3] = ""; act[2] = True; self._send(); step = replycheck.action(attempt, why); attempt += 1       # (nothing of it was carried out: only a command that is complete goes to the Mac)
                 if step == "human": halted = True; self.n += 1; self.acts.append([self.n, f.n if f else self.used, True, replycheck.HUMAN]); act = self.acts[-1]; del self.acts[:-4]; self._send(); break
                 hint, forced = " " + replycheck.REMINDER, step == "force" and self._forced() is True
@@ -735,15 +743,15 @@ class Session:
 
     def _shrink(self, f, px):
         """The screenshot as it stays in the history: small. (a thread of its own, while the turn runs)"""
-        from PIL import Image
+        from PIL import Image  # type: ignore[import-not-found]
         W, H = self.small; im = Image.frombytes("RGB", (f.w, f.h), bytes(f.raw) if f.raw is not None else px.cpu().numpy().tobytes()).resize((W, H), Image.BILINEAR, reducing_gap=2.0)
         b = bytearray(im.tobytes()); return dataclasses.replace(f, w=W, h=H, ident=f.ident + "-s", item=self.frames.item(W, H, b), sent=False, raw=b if f.raw is not None else None)
 
     def _dump(self, ids, f):
         """For looking into it: the prompt as text and the newest screenshot as the model gets them."""
         import base64, io
-        from PIL import Image
-        import numpy as np
+        from PIL import Image  # type: ignore[import-not-found]
+        import numpy as np  # type: ignore[import-not-found]
         pad = self.ctx.pad; a = np.asarray(ids); keep = np.ones(len(a), bool); keep[1:] = ~((a[1:] == pad) & (a[:-1] == pad))
         d = dict(asked=DUMP_TOK[id(self.ctx.tok)].decode(a[keep].tolist()))
         if f is not None: b = io.BytesIO(); px = bytes(f.raw) if f.raw is not None else f.item["pixel_values"].data.cpu().numpy().tobytes(); Image.frombytes("RGB", (f.w, f.h), px).save(b, "JPEG", quality=80); d["jpg"] = base64.b64encode(b.getvalue()).decode()
