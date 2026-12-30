@@ -403,7 +403,7 @@ class Session:
     def __init__(self, engine, link, frames, o):
         self.engine, self.link, self.frames, self.o, self.loop = engine, link, frames, o, asyncio.get_running_loop()
         self.ctx = self.context_type(frames)
-        self.inject = [str(x) for x in (o.get("inject_replies") or [])][:6]            # (test only, AH-604-6: the first replies of the session are these instead of the model's; the check, the retries and the log are the real ones)
+        self.inject = []                                                                  # (test only, AH-604-6: see _generate_turn)
         self.latest = None; self.used = -1; self.said = []; self.wake = asyncio.Event(); self.closed = False; self.resting = True; self.prose = 0; self.hold = 0.0
         self.acts = []; self.n = 0; self.name = f"live{time.time_ns():x}"; self.sid = None; self.pix = None; self.log = []; self.nreq = 0; self.next = None; self.settle = float(o.get("settle_ms", 0))
         self.base = (0, 0.0); self.errors = {}; self.dumping = []; self.ahead_done = None; self.shrunk = None; self.gaps = []; self.prime_ms = 60.0; self.last_end = 0.0
@@ -676,6 +676,7 @@ class Session:
         await self._generate_turn(f, say, heard, small, t_turn)
 
     async def _generate_turn(self, f, say, heard, small, t_turn):
+        if self.o.get("inject_replies"): self.inject = [str(x) for x in self.o.pop("inject_replies")][:6]       # (test only, AH-604-6: the first replies of the session are these instead of the model's; the check, the retries and the log are the real ones. The options come in a message after the session starts)
         c, redo, attempt, rejected, hint, forced, halted = self.ctx, 0, 1, [], "", False, False             # (a reply that is not exactly one command is asked for again, in this turn: replycheck)
         while True:
             t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, (stamp + hint).strip()); ids = self._forced(ids) if forced else ids; test_reply = bool(self.inject); gen = self._canned(self.inject.pop(0), forced) if test_reply else self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False

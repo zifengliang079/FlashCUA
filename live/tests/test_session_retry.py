@@ -20,8 +20,9 @@ def run_turn(model_replies, inject=()):
     c = types.SimpleNamespace(turns=[], cut=0, mark=MARK, effort="on", lead="", end=7, format="qwen4", calls=False, one=False, enc=lambda s: [9], length=lambda: 0)
     prompts, asked, logged = [], [], []
     c.prompt = lambda n, cut, f, say, stamp: (prompts.append(stamp), ([1, 2, 3], None, None))[1]
-    s = types.SimpleNamespace(ctx=c, o={"dump": False}, acts=[], n=0, used=0, latest=None, small=None, said=[], sentences=[], stopped=False, errors={}, since=None, need=0, need_at=0,
-                              keep_waits=False, one=False, resting=False, hold=0.0, settle=0.0, log=[], dumping=[], inject=list(inject), loop=None, sid="liveabc",
+    s = types.SimpleNamespace(ctx=c, o={"dump": False, **({"inject_replies": list(inject)} if inject else {})},         # (the test replies come in the options, as the Mac sends them)
+                               acts=[], n=0, used=0, latest=None, small=None, said=[], sentences=[], stopped=False, errors={}, since=None, need=0, need_at=0,
+                              keep_waits=False, one=False, resting=False, hold=0.0, settle=0.0, log=[], dumping=[], inject=[], loop=None, sid="liveabc",
                               link=mock.MagicMock(), _send=lambda: None, stamp=lambda f: "", _track_held=lambda *a: None)
     s.link.rtt.return_value = 160.0
     s._forced = lambda ids=None: True if ids is None else list(ids) + [99]              # (the prompt that ends with «: 99 marks it)

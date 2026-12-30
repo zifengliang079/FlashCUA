@@ -154,3 +154,6 @@ id_ed25519*
 *.so
 *.o
 *.a
+
+# AH-604: a local test tool (10 connections to a relay), not part of the project
+live/probe.py
