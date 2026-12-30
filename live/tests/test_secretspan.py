@@ -20,6 +20,15 @@ class SpanRules(unittest.TestCase):
         seq = ["«click!1,2»", '«note!190,204,"secret:start"»', "«click!565,204»", '«note!640,100,"secret:end"»', "«click!1,1»"]
         self.assertEqual(self.run_seq(seq), [False, True, True, True, False])
 
+    def test_the_marks_the_guide_asks_for_are_valid_commands(self):                  # (runs live07b85da7 and live870cc3f2: the guide showed «note!"secret:start"», the format check refused it three times, and the step ended as invalid format)
+        import re
+        import replycheck
+        marks = re.findall(r"«note![^»]*»", secretspan.GUIDE)
+        self.assertEqual(len(marks), 2)
+        for m in marks:
+            self.assertIsNone(replycheck.check(m), m)
+        self.assertEqual(self.run_seq(marks), [True, True])
+
     def test_a_code_typed_without_a_mark_is_hidden_alone(self):
         self.assertEqual(self.run_seq(["«type!\"482913\"»", "«type!\"hello\"»", "«type!\"ab\"»"]), [True, False, False])
 

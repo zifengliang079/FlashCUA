@@ -10,8 +10,9 @@ END = re.compile(r"«\s*note!\s*" + AT + r"\"?\s*secret:end\b", re.I)
 CODE = re.compile(r"«\s*type!\s*\"\s*[\d\s-]{4,12}\"?\s*»?\s*$", re.I)
 MAX_TURNS = 60
 
-GUIDE = ("A one-time code or a sign-in link may come by email. Before you open the candidate's email for it, answer «note!\"secret:start\"»; "
-         "when the code or link has been used on the site, answer «note!\"secret:end\"». Nothing between the two is recorded. Never say the code in your own words.")
+GUIDE = ("A one-time code or a sign-in link may come by email. Before you open the candidate's email for it, answer «note!640,100,\"secret:start\"»; "
+         "when the code or link has been used on the site, answer «note!640,100,\"secret:end\"» (a note always has a point: note!X,Y,\"text\"). "
+         "Nothing between the two is recorded. Never say the code in your own words.")
 
 
 class Span:
