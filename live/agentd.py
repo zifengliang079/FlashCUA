@@ -45,6 +45,9 @@ END = re.compile(r'\b(done|fail)!"((?:[^"\\]|\\.)*)"')
 END_BARE = re.compile(r'«(done|fail)!([^"»][^»]*)»')       # the model sometimes leaves the quotes out: «done!Berlin is the largest.»
 ACTION = re.compile(r"^\s*\d+\s+\d+\s+(.+)$")
 HEARTBEAT_SECONDS, EVENT_SECONDS = 15, 5
+STOP_GRACE_SECONDS = 1.0                               # AH-601-11: after a stop, Live gets this long to let go of its keys and exit before it is killed
+STOP_WAIT_SECONDS = 25                                 # the backend holds the stop request open this long (its LIVE_STOP_WAIT_MS); the Mac asks again at once
+SILENCE_STOP_SECONDS = 60                              # AH-601-11: no answer from the backend for more than this while a step runs: the bot stops by itself (a shorter silence changes nothing)
 ENDPOINT = Path.home() / "live" / "endpoint.json"      # where the Live panel looks for the server
 IDLE_LOG_SECONDS = 60                                  # while waiting for work, say so this often (shows the claim loop is alive)
 LAST_STEP = Path.home() / "live" / "last_step.json"    # the step that last ended needing a person, for a rerun from the panel
@@ -114,19 +117,31 @@ def load_env(path):
 class Backend:
     def __init__(self, url, key, name):
         self.url, self.key, self.name = url.rstrip("/"), key, name
+        self.last_ok = time.time()                             # AH-601-11: when the backend last answered anything (a 4xx or 5xx is an answer too: the server is there)
 
     def call(self, path, body, timeout=30):
         req = urllib.request.Request(self.url + path, method="POST", data=json.dumps(body).encode(),
                                      headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            return json.load(r).get("result") or {}
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                out = json.load(r).get("result") or {}
+        except urllib.error.HTTPError:
+            self.last_ok = time.time()
+            raise
+        self.last_ok = time.time()
+        return out
 
     def send(self, path, body, timeout=SEND_TIMEOUT):
         """call() for the report routes: the answer as the backend gave it ({"result": {...}} or the object itself)."""
         req = urllib.request.Request(self.url + path, method="POST", data=json.dumps(body).encode(),
                                      headers={"Authorization": "Bearer " + self.key, "Content-Type": "application/json"})
-        with urllib.request.urlopen(req, timeout=timeout) as r:
-            raw = r.read()
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as r:
+                raw = r.read()
+        except urllib.error.HTTPError:
+            self.last_ok = time.time()
+            raise
+        self.last_ok = time.time()
         try:
             data = json.loads(raw) if raw.strip() else {}
         except ValueError:
@@ -917,6 +932,10 @@ class AppRun:
         self._signal("KILL")
         self.p.kill()
 
+    def gone(self):
+        """AH-601-11: `open` has ended and no process of this run is left (the process list is asked, not trusted to `open`)."""
+        return self.p.poll() is not None and subprocess.run(["/usr/bin/pgrep", "-f", self.match], capture_output=True).returncode != 0
+
     def lines(self):
         pos, rest = 0, ""
         while True:
@@ -1254,18 +1273,118 @@ class Agent:
         self.desk = threading.Lock()                           # clearing the desk takes seconds; a step waits for it rather than racing it
         self.board = Clipboard()
         self.step_id, self.proc, self.stopped = None, None, False
+        self.stop_lock = threading.Lock()
+        self.stop_done = threading.Event()                     # set when a stop has finished its work (Live gone, keys let go): the step is not reported before
+        self.stop_by, self.stop_at, self.stop_seconds, self.live_gone = None, None, None, True     # AH-601-11: who stopped the step, when this Mac learned of it, how long until Live was gone, whether it was confirmed gone
         self.trail = Trail()                                   # what the last steps did, for the next one
         self.reachable = None                                  # None until the first heartbeat; then whether the backend answered
         self.outbox = Outbox()                                 # reports the backend could not take, sent again when it can
         self.reporter = None                                   # the TurnReporter of the Live run in progress
 
-    def request_stop(self):
-        """The backend asked for a stop (in the answer to a heartbeat or to a turn report): end the Live run in progress."""
-        if self.step_id:
-            print(f"stop requested for step {self.step_id}: terminating Live", flush=True)
-            self.stopped = True
-            if self.proc and self.proc.poll() is None:
-                self.proc.terminate()
+    def request_stop(self, by="admin"):
+        """The backend asked for a stop (the stop request that is kept open, the heartbeat or the answer to a turn report): see stop_now."""
+        self.stop_now(by)
+
+    def begin(self, step):
+        """A step was claimed: from here a stop is seen, even before Live starts (the desk is cleared and the browser opened first, which takes seconds)."""
+        self.step_id, self.stopped = step["id"], False
+        self.stop_by, self.stop_at, self.stop_seconds, self.live_gone = None, None, None, True
+        self.stop_done.clear()
+
+    def stop_now(self, by="admin"):
+        """AH-601-11: end the step now. Live gets the stop signal (it lets go of every key and mouse button itself, then exits), is killed when still there
+        after STOP_GRACE_SECONDS, and is confirmed gone before anything is reported. After a kill it cannot have let go, so a blind release follows.
+        Safe to call from any thread, more than once: only the first call does the work. With no Live running yet the flag alone is enough: nothing starts after it."""
+        with self.stop_lock:
+            if not self.step_id or self.stopped:
+                return
+            self.stopped, self.stop_by, self.stop_at = True, by, time.time()
+            proc = self.proc
+        print(f"stop requested for step {self.step_id} ({by}): " + ("ending Live" if proc else "Live has not started, it will not"), flush=True)
+        try:
+            if proc is not None:
+                self.end_live(proc)
+            else:
+                self.stop_seconds = 0.0
+        finally:
+            self.stop_done.set()
+
+    def end_live(self, proc):
+        gone = lambda: proc.gone() if hasattr(proc, "gone") else proc.poll() is not None
+        began, killed = time.time(), False
+        try:
+            proc.terminate()
+            while time.time() - began < STOP_GRACE_SECONDS and not gone():
+                time.sleep(0.02)
+            if not gone():
+                killed = True
+                print(f"step {self.step_id}: Live was still there after {STOP_GRACE_SECONDS:.0f} s, killing it", flush=True)
+                proc.kill()
+                until = time.time() + 0.5
+                while time.time() < until and not gone():
+                    time.sleep(0.02)
+        except OSError as exc:
+            print(f"step {self.step_id}: ending Live failed: {why(exc)}", flush=True)
+        self.live_gone = bool(gone())
+        self.stop_seconds = round(time.time() - (self.stop_at or began), 1)
+        if killed:
+            self.release_blind()
+        print(f"step {self.step_id}: Live " + ("is gone" if self.live_gone else "is STILL RUNNING") + f" {self.stop_seconds} s after the stop", flush=True)
+
+    def release_blind(self):
+        """After a kill Live's own list of held keys is gone: Live's `release` command lets go of every key and button (best effort, a few seconds at most)."""
+        try:
+            if self.launch == "app":
+                subprocess.run(["/usr/bin/open", "-n", "-W", "-a", str(self.live_bin.parents[2]), "--args", "release"], capture_output=True, timeout=5)
+            else:
+                subprocess.run([str(self.live_bin), "release"], capture_output=True, timeout=5)
+        except (OSError, subprocess.SubprocessError) as exc:
+            print(f"step {self.step_id}: the blind release failed: {why(exc)}", flush=True)
+
+    def stop_fields(self):
+        """What the stop adds to the step's report: who asked, seconds until Live was gone, whether it was confirmed gone."""
+        return {"stoppedBy": self.stop_by or "admin", "secondsToStop": self.stop_seconds if self.stop_seconds is not None else 0.0, "liveGone": self.live_gone}
+
+    def stop_result(self):
+        by = self.stop_by or "admin"
+        text = "Stopped on request." if by == "admin" else f"Stopped by the Mac: no answer from the backend for more than {SILENCE_STOP_SECONDS} s."
+        return {"status": "stopped", "text": text, **self.stop_fields()}
+
+    def stop_poll(self):
+        """One round of the request that is kept open for a stop. True when it asked this Mac to stop."""
+        sid = self.step_id
+        if not sid or self.stopped:
+            return None
+        try:
+            answer = self.api.call("/agent/stop-wait", {"name": self.api.name, "stepId": sid}, STOP_WAIT_SECONDS + 10)
+        except (OSError, ValueError):
+            return False                                       # the backend is away: the silence check decides, the heartbeat is the backup
+        if answer.get("stop") and self.step_id == sid:
+            self.stop_now("admin")
+            return True
+        return False
+
+    def stop_watch(self):
+        """AH-601-11: one request kept open to the backend, only for a stop. It does not wait for the 15 s heartbeat, which can be held up by anything else it does."""
+        while True:
+            ran = self.stop_poll()
+            time.sleep(0.2 if ran is None else 1 if ran is False and self.api_resting_hint() else 0)
+
+    def api_resting_hint(self):
+        return time.time() - self.api.last_ok > 5              # the last answer is old: do not ask in a tight loop
+
+    def silence_check(self, now=None):
+        """AH-601-11: no answer from the backend for more than SILENCE_STOP_SECONDS while a step runs: stop, the same way. The report is kept and sent when it is back."""
+        if self.step_id and not self.stopped and (now or time.time()) - self.api.last_ok > SILENCE_STOP_SECONDS:
+            print(f"step {self.step_id}: the backend has not answered for {SILENCE_STOP_SECONDS} s, stopping", flush=True)
+            self.stop_now("backend silent")
+            return True
+        return False
+
+    def silence_watch(self):
+        while True:
+            time.sleep(1)
+            self.silence_check()
 
     def stash(self):
         """The agent is being stopped: the turns not yet sent are kept for the next start."""
@@ -1399,6 +1518,8 @@ class Agent:
         units, work_id = work.clean_units(spec.get("units")), spec.get("workId") or step["runId"]
         if not units:
             return self.finish(step, {"status": "failed", "text": "The work step had no usable units."})
+        if self.stopped:
+            return self.finish(step, self.stop_result())
         store = work.WorkStore(work_id)
         step = self.show(step)
         base = {k: step[k] for k in ("id", "relay", "key", "front") if k in step}
@@ -1415,16 +1536,21 @@ class Agent:
             return self.finish(step, {"status": "failed", "text": f"The work ended ({reason}) but the upload failed; the results are kept on this Mac."})
         text = work.summary(units, store, reason)
         store.clear()
-        self.finish(step, {"status": "stopped" if reason == "stopped" else "done", "text": text})
+        self.finish(step, {"status": "stopped", "text": text, **self.stop_fields()} if reason == "stopped" and self.stopped else {"status": "stopped" if reason == "stopped" else "done", "text": text})
 
     def run_step(self, step):
-        self.step_id, self.stopped = step["id"], False
+        if self.step_id != step["id"]:
+            self.begin(step)                                    # (the loop has done it already; a step started directly has not)
         if step["kind"] == "work":
             return self.run_work(step)
         print(f"step {step['id']} ({step['kind']}) claimed, launching Live via {self.launch}", flush=True)
+        if self.stopped:                                        # AH-601-11: a stop that came before anything started: nothing starts
+            return self.finish(step, self.stop_result())
         step, early = self.with_candidate(step)
         if early:
             return self.finish(step, early)
+        if self.stopped:
+            return self.finish(step, self.stop_result())
         if self.browser and (step.get("clear") or step["kind"] == "clear"):    # the desk is cleared only when an admin says so (or when the model server comes or goes): what a person left on screen stays for the next step
             print(f"step {step['id']}: an admin asked for a clear desk", flush=True)
             self.clear(True)
@@ -1432,6 +1558,8 @@ class Agent:
                 closed = bool(step.get("all") and self.apply_browser and osa(close_script(self.apply_browser)))
                 return self.finish(step, {"status": "done", "text": "The desk was cleared: the browser was quit and opened fresh." + (f" The windows of {self.apply_browser} were closed too." if closed else "")})
         step = self.show(step)
+        if self.stopped:
+            return self.finish(step, self.stop_result())
         step = {**step, "trail": self.trail.text()}
         deadline = time.time() + step["maxSeconds"]
         clips = Clips(step.get("answers"), self.board) if step.get("answers") else None
@@ -1441,7 +1569,12 @@ class Agent:
                 step = {**step, **clips.fields(True)}
                 print(f"step {step['id']}: {len(clips.short)} answers in the prompt, {len(clips.queue) + bool(clips.current)} to paste from the clipboard", flush=True)
             while True:
+                if self.stopped:                                # a stop before every start and restart of Live, also in the loops for pasting and for more text
+                    result, scrub = self.stop_result(), (lambda t: t)
+                    break
                 result, scrub = self.run_live(step)
+                if self.stopped:
+                    break
                 if clips and clips.current and wants_next_paste(result):
                     remaining = int(deadline - time.time())
                     if remaining < 30:
@@ -1481,6 +1614,8 @@ class Agent:
 
     def run_live(self, step):
         """One Live run of the step: -> (what is reported for it, the function that hides the secrets)."""
+        if self.stopped:                                       # AH-601-11: never start Live after a stop
+            return self.stop_result(), (lambda t: t)
         secrets = [s for s in (step["key"],) if s]
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", step.get("front") or self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
@@ -1503,6 +1638,8 @@ class Agent:
             else:
                 proc = self.proc = subprocess.Popen([str(self.live_bin), *args], env={**os.environ, "LIVE_KEY": step["key"]}, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
                 stream = proc.stdout
+            if self.stopped:                                   # the stop came while Live was being launched: stop_now saw no process then, so end it here
+                self.end_live(proc)
             watchdog = threading.Timer(step["maxSeconds"] + 45, proc.kill)
             watchdog.start()
             ended = threading.Event()
@@ -1578,6 +1715,9 @@ class Agent:
                 print(f"step {step['id']}: the model acted but never finished; if nothing happened on screen, check Live's permissions line above", flush=True)
             result = outcome(*parse_end(lines), self.stopped, tail_of(lines), actions, last_turns(lines), pulse["stalled"], pulse["blocked"])
             trip = reporter.median_rtt()
+            if self.stopped:
+                self.stop_done.wait(8)                         # Live is gone and the keys are let go before the step is reported as stopped
+                result = {**result, "text": self.stop_result()["text"], **self.stop_fields()}
             result = {**result, "sessionId": sid, **({"roundTripMs": trip} if trip else {})}
             if result["status"] == "failed":
                 print(f"step {step['id']} output (exit {proc.returncode}):", *lines[-8:], sep="\n  ", flush=True)
@@ -1661,6 +1801,8 @@ class Agent:
         if old or self.outbox.count():
             print(f"{self.outbox.count()} report(s) kept on this Mac from before ({old} too old, dropped): sending them", flush=True)
         threading.Thread(target=self.heartbeats, daemon=True).start()
+        threading.Thread(target=self.stop_watch, daemon=True).start()
+        threading.Thread(target=self.silence_watch, daemon=True).start()
         delay, polls, since = 1, 0, time.time()
         while True:
             try:
@@ -1676,6 +1818,7 @@ class Agent:
                 continue
             if step:
                 print(f"claimed step {step['id']} of run {step['runId']}: {step['instruction'][:120]!r} (limit {step['maxSeconds']} s)", flush=True)
+                self.begin(step)                                # a stop is seen from here on, also while the desk is being cleared
                 self.enter_session(step)
                 self.run_step(step)
                 polls, since = 0, time.time()

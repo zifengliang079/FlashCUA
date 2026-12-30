@@ -99,6 +99,10 @@ case "run":                                                   // a session witho
     Task { do { try await eyes.start(window: pid) } catch { fail("capture: \(error)") }; sem.signal() }; sem.wait(); usleep(300_000)
     eyes.truth = opt("truth"); eyes.exactOnly = args.contains("--exact"); let hands = Hands(area: { eyes.area }, pid: args.contains("--hid") ? nil : pid, dry: args.contains("--dry")); let t0 = Clock.ms()
     guard let s = Session(relay: relay, eyes: eyes, hands: hands) else { fail("could not connect") }
+    // AH-601-11: a stop (the agent sends SIGTERM) lets go of every key and button first, then ends. The main thread sleeps in a loop below, so the handler runs on its own queue.
+    signal(SIGTERM, SIG_IGN); signal(SIGINT, SIG_IGN)
+    let stops = [SIGTERM, SIGINT].map { sig in DispatchSource.makeSignalSource(signal: sig, queue: DispatchQueue.global(qos: .userInteractive)) }
+    for t in stops { t.setEventHandler { hands.dropNow(); print("stopped by signal: keys and buttons let go"); exit(0) }; t.resume() }
     print(String(format: "connected in %.0f ms, round trip %.1f ms", Clock.ms() - t0, s.rtt)); s.onClosed = { print("closed") }
     print("permissions: accessibility=\(AXIsProcessTrusted()) postEvent=\(CGPreflightPostEventAccess()) screenCapture=\(CGPreflightScreenCaptureAccess()) pid=\(getpid())")      // keys and clicks are dropped without a word when postEvent is false
     // For the agent's report (live/agentd.py): one line per turn with what the server recorded, one per action that could not be run, and a picture on an error or a hand-over to a person (--shots <folder>).
@@ -116,6 +120,9 @@ case "run":                                                   // a session witho
     if let x = opt("lose"), let at = Double(x) { DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.loseNext = true } }
     if let x = opt("also"), let k = x.firstIndex(of: ":"), let at = Double(x[..<k]) { let w = String(x[x.index(after: k)...]); DispatchQueue.global().asyncAfter(deadline: .now() + at) { s.say(w) } }
     let over = Clock.ms() + num("seconds", 15) * 1e3; while Clock.ms() < over { usleep(20_000); if let d = finished, Clock.ms() - d > 1500 { break } }; s.stop(); usleep(300_000); if let f = opt("log") { save([["offset": s.offset, "rtt": s.bestRtt]] + s.snapshot(), f) }; s.close(); eyes.stop()
+
+case "release":                                               // AH-601-11: let go of every key and mouse button, blindly:  live release  (the agent runs it after it had to kill a run)
+    Hands.releaseAll(); usleep(100_000); print("released")
 
 case "hear":                                                  // speech alone:  live hear [--file x.wav] [--seconds 10] [--limit 200] [--trace]
     let ears = Ears(); ears.limit = num("limit", 200); ears.trace = args.contains("--trace"); ears.onSentence = { t, last, end in print(String(format: "SENTENCE, %.0f ms after the last sound: %@", end - last, t)) }

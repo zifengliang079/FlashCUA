@@ -25,6 +25,19 @@ final class Hands {
 
     /// Drops everything that has not been carried out yet.
     func drop() { lock.lock(); epoch += 1; lock.unlock(); q.async { self.letGo() } }
+    /// AH-601-11: as drop(), but returns only when every key and button is let go (for a stop signal: the process exits right after).
+    func dropNow() { lock.lock(); epoch += 1; lock.unlock(); q.sync { self.letGo() } }
+    /// AH-601-11: a blind let-go for after Live was killed and its own list of what was held is gone: every modifier and key up, every mouse button up at the pointer.
+    /// A key up for a key that is not down does nothing, so this is safe to send when unsure. Events carry our mark, so the stop key ignores them.
+    static func releaseAll() {
+        let s = CGEventSource(stateID: .hidSystemState)
+        func send(_ e: CGEvent?) { guard let e else { return }; e.setIntegerValueField(.eventSourceUserData, value: Hands.mark); e.post(tap: .cghidEventTap) }
+        for (_, k) in modifierKeys { let e = CGEvent(keyboardEventSource: s, virtualKey: k, keyDown: false); e?.type = .flagsChanged; e?.flags = []; send(e) }
+        for k in 0..<128 where !modifierKeys.contains(where: { $0.1 == CGKeyCode(k) }) { send(CGEvent(keyboardEventSource: s, virtualKey: CGKeyCode(k), keyDown: false)) }
+        let at = CGEvent(source: nil)?.location ?? .zero
+        let ups: [(CGEventType, CGMouseButton)] = [(.leftMouseUp, .left), (.rightMouseUp, .right), (.otherMouseUp, .center)]
+        for (t, b) in ups { send(CGEvent(mouseEventSource: s, mouseType: t, mouseCursorPosition: at, mouseButton: b)) }
+    }
     func run(_ s: Step, done: @escaping (Double) -> Void) {
         lock.lock(); let e = epoch; lock.unlock()
         q.async { self.lock.lock(); let ok = e == self.epoch; self.lock.unlock(); if ok { if self.dry { self.preview(s) } else { self.perform(s) }; done(Clock.ms()) } }
