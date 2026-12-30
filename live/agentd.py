@@ -36,6 +36,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
+import secretspan                                            # AH-604: turns that hold a one-time code are reported by number and time only
 import work                                                  # AH-601: a step of many small browser units, run here and uploaded once
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -822,7 +823,7 @@ def build_instruction(step, guide=True, device=True, browser=None):
     if step.get("context") and not looks_for_jobs(step["instruction"]):
         parts.append(FORM_REPORT)
     if guide:
-        parts.append(GUIDE + (GUIDE_DEFER if step.get("mode") == "defer" else ""))
+        parts.append(GUIDE + (GUIDE_DEFER if step.get("mode") == "defer" else "") + " " + secretspan.GUIDE)
     if step.get("trail"):
         parts.append("Steps before this one on this screen, newest first (the older, the shorter; the page may have changed since, so trust the screen over this): " + step["trail"])
     if step.get("previous"):
@@ -1073,6 +1074,7 @@ class TurnReporter:
 
     def __init__(self, api, outbox, step_id, session_id, name, on_stop=None, clock=time.time):
         self.api, self.outbox, self.step_id, self.session_id, self.name, self.on_stop, self.clock = api, outbox, step_id, session_id, name, on_stop, clock
+        self.span, self.hidden = secretspan.Span(), set()      # turns with a one-time code: nothing but their number and times leaves the Mac
         self.lock = threading.RLock()
         self.dirty, self.tail, self.urgent, self.last = [], None, False, clock()       # turns still to send (in order), the newest turn, whether to send now, when the last batch went
         self.seen, self.errors, self.sent, self.shots, self.rtts, self.connect_rtt = set(), set(), set(), [], [], None
@@ -1102,6 +1104,9 @@ class TurnReporter:
 
     def add(self, rec):
         turn = turn_record(rec)
+        if self.span.feed(rec.get("text")):
+            turn.update(command="", thought="", rejected=[], attempts=1, frame=None, secret=True)
+            self.hidden.add(turn["turn"])
         with self.lock:
             if isinstance(rec.get("rtt"), (int, float)):
                 self.rtts.append(rec["rtt"])
@@ -1127,6 +1132,9 @@ class TurnReporter:
 
     def shot(self, n, kind, path):
         with self.lock:
+            if n in self.hidden:                               # a picture of a turn with a code is never kept or sent
+                Path(path).unlink(missing_ok=True)
+                return
             self.shots.append({"turn": n, "kind": kind, "path": path, "at": self.clock()})
             self.urgent = True
 
@@ -1491,6 +1499,7 @@ class Agent:
             threading.Thread(target=stall_watch, daemon=True).start()
             self.post(f"/agent/steps/{step['id']}/events", {"text": "starting Live on the Mac"})
             try:
+                line_span = secretspan.Span()
                 for raw in stream:
                     line = scrub(raw.rstrip())
                     if line.startswith(("TURN ", "TURNERR ", "SHOT ")):      # the app's record of a turn, an error it met, a picture it saved: for the report, not for the output below
@@ -1504,6 +1513,9 @@ class Agent:
                             _, kind, path = rest.split(" ", 2)
                             reporter.shot(int(first), kind, path)
                         continue
+                    shown = ACTION.match(line)
+                    if shown and line_span.feed(shown.group(1)):       # the action line of a turn with a one-time code: neither the log, the events nor Slack get its words
+                        line = re.sub(r"^(\s*\d+\s+\d+\s+).+$", r"\1[one-time code, not recorded]", line)
                     lines.append(line)
                     trip = TRIP.match(line)
                     if trip:

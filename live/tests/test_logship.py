@@ -134,6 +134,19 @@ class Writing(Base):
         self.assertEqual(L[1]["screenshot"], "turn-000042.jpg"); self.assertNotIn("jpg", L[1]); self.assertNotIn("session_id", L[1])
         self.assertTrue((self.root / "live1" / "screens" / "turn-000042.jpg").exists())
 
+    def test_one_time_code_turns_keep_only_number_and_time(self):
+        class S: shipping = True; sid = "live1"; dumping = []
+        s = S()
+        for n, cmd in [(1, "«click!1,2»"), (2, '«note!"secret:start"»'), (3, "«type!\"123456\"»"), (4, '«note!"secret:end"»'), (5, "«click!3,4»")]:
+            logship.turn(s, {"n": n, "text": cmd, "thought": "the code is 123456" if n in (2, 3, 4) else "ok", "jpg": JPG, "attempts": 2, "rejected": [{"text": "x"}], "p": n})
+        self.settle(5)
+        L = [json.loads(x) for x in (self.root / "live1" / "entries.jsonl").read_text().splitlines()]
+        self.assertEqual([e.get("secret", False) for e in L], [False, True, True, True, False])
+        for e in L[1:4]:
+            self.assertEqual((e["command"], e["thought_full"], e["rejected"], e["screenshot"], e["timings"]), ("", "", [], None, {"p": e["turn"]}))
+        self.assertEqual(sorted(x.name for x in (self.root / "live1" / "screens").iterdir()), ["turn-000001.jpg", "turn-000005.jpg"])
+        self.assertNotIn("123456", (self.root / "live1" / "entries.jsonl").read_text())
+
     def test_noop_has_no_screenshot(self):
         logship.log_turn(turn(1, cmd="«noop!»")); logship.log_turn(turn(2, cmd="waiting\n«noop!»")); logship.log_turn(turn(3, cmd="«noop!»", jpg=None)); self.settle(3)
         L = [json.loads(x) for x in (self.root / "live1" / "entries.jsonl").read_text().splitlines()]

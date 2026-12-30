@@ -1026,6 +1026,29 @@ class ReportCase(unittest.TestCase):
         return [t for p, b in self.api.posts if p.endswith("/turns") for t in b["turns"]]
 
 
+class SecretTurns(ReportCase):
+    def test_turns_with_a_code_go_out_by_number_and_time_only(self):
+        for n, text in [(1, "«click!1,2»"), (2, '«note!"secret:start"»'), (3, "«type!\"123456\"»"), (4, '«note!"secret:end"»'), (5, "«click!3,4»")]:
+            self.r.add(rec(n, text, thought="the code is 123456" if n in (2, 3, 4) else "ok"))
+        self.tick(final=True)
+        sent = {t["turn"]: t for t in self.sent_turns()}
+        self.assertEqual(sorted(sent), [1, 2, 3, 4, 5])
+        for n in (2, 3, 4):
+            t = sent[n]
+            self.assertEqual((t["command"], t["thought"], t["rejected"], t.get("secret")), ("", "", [], True))
+            self.assertIsNotNone(t["totalMs"])
+        self.assertNotIn("123456", json.dumps(self.api.posts))
+        self.assertNotIn("secret", sent[1]); self.assertEqual(sent[5]["command"], "«click!3,4»")
+
+    def test_a_picture_of_a_turn_with_a_code_is_deleted_not_sent(self):
+        shot = Path(self.dir.name) / "s.jpg"; shot.write_bytes(b"\xff\xd8x\xff\xd9")
+        self.r.add(rec(1, '«note!"secret:start"»')); self.r.shot(1, "error", str(shot)); self.tick(final=True)
+        self.assertFalse(shot.exists()); self.assertEqual([p for p, _ in self.api.posts if p.endswith("/screenshots")], [])
+
+    def test_the_instruction_tells_the_model_how_to_mark_a_code(self):
+        self.assertIn("secret:start", agentd.build_instruction({"instruction": "x"}, True, False))
+
+
 class TurnReports(ReportCase):
     def test_session_id_is_live_and_eight_hex_characters_and_new_each_time(self):
         a, b = agentd.new_session_id(), agentd.new_session_id()

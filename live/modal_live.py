@@ -55,7 +55,7 @@ if modal.is_local() and DEEPSEEK:
     for name in DEEPSEEK_FILES:
         image = image.add_local_file(str(ROOT / name), "/live/" + name)
 if modal.is_local():
-    for name in ("server.py", "wire.py", "session.py", "logship.py", "ears.py", "prompt.txt"):
+    for name in ("server.py", "wire.py", "session.py", "logship.py", "secretspan.py", "replycheck.py", "ril.py", "ears.py", "prompt.txt"):
         image = image.add_local_file(str(HERE / name), "/live/" + name)
     for name in ("engine.py", "live.py", "server.py", "stream.py", "author.py"):
         image = image.add_local_file(str(ROOT / "asr/x2" / name), "/asr/x2/" + name)

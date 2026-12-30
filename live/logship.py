@@ -16,6 +16,8 @@ import time
 import urllib.request
 from pathlib import Path
 
+import secretspan
+
 PART_BYTES, EVERY = 10 * 1024 * 1024, 60.0
 ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
 enabled = lambda: bool(os.environ.get("LIVE_LOG_URL") and os.environ.get("LIVE_LOG_KEY"))
@@ -67,6 +69,10 @@ TIMES = ("start", "p", "first", "end", "got", "t_cap", "cached", "cut", "est", "
 def turn(s, rec):
     """Turn end. The screenshot is made by a thread after the turn (the dump): the entry waits for it, without blocking the loop."""
     if not getattr(s, "shipping", False): return
+    if not hasattr(s, "span"): s.span = secretspan.Span()
+    if s.span.feed(rec.get("text")):                                  # a one-time code is in play: the turn number and the times only, no screenshot, reasoning or command
+        log_turn(dict(session_id=s.sid, kind="turn", turn=rec.get("n"), secret=True, thought_full="", command="", attempts=1, rejected=[], timings={k: rec[k] for k in TIMES if k in rec}))
+        return
     def emit(_=None):
         log_turn(dict(session_id=s.sid, kind="turn", turn=rec.get("n"), thought_full=rec.get("thought", ""), command=rec.get("text", ""), attempts=rec.get("attempts", 1), rejected=rec.get("rejected", []),
                       timings={k: rec[k] for k in TIMES if k in rec}, jpg=rec.get("jpg")))
