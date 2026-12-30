@@ -16,6 +16,10 @@ class SpanRules(unittest.TestCase):
         seq = ["«click!1,2»", '«note!"secret:start"»', "«click!5,5»", '«type!"123456"»', '«note!"secret:end"»', "«click!1,1»"]
         self.assertEqual(self.run_seq(seq), [False, True, True, True, True, False])
 
+    def test_marks_with_a_point_before_the_text_count(self):                           # (session live9d062a8c: the model wrote «note!190,204,"secret:start"»)
+        seq = ["«click!1,2»", '«note!190,204,"secret:start"»', "«click!565,204»", '«note!640,100,"secret:end"»', "«click!1,1»"]
+        self.assertEqual(self.run_seq(seq), [False, True, True, True, False])
+
     def test_a_code_typed_without_a_mark_is_hidden_alone(self):
         self.assertEqual(self.run_seq(["«type!\"482913\"»", "«type!\"hello\"»", "«type!\"ab\"»"]), [True, False, False])
 

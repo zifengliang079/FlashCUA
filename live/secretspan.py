@@ -4,8 +4,9 @@ link is used on the site. The model server (logship) and the Mac agent (agentd) 
 A code typed on its own (type! of 4 to 10 digits) is hidden even with no mark, and a span the model never ends is closed after MAX_TURNS."""
 import re
 
-START = re.compile(r"«\s*note!\s*\"?\s*secret:start\b", re.I)
-END = re.compile(r"«\s*note!\s*\"?\s*secret:end\b", re.I)
+AT = r"(?:-?\d+\s*,\s*-?\d+\s*,\s*)?"                  # (the model often writes a point before the text, like «note!190,204,"secret:start"»)
+START = re.compile(r"«\s*note!\s*" + AT + r"\"?\s*secret:start\b", re.I)
+END = re.compile(r"«\s*note!\s*" + AT + r"\"?\s*secret:end\b", re.I)
 CODE = re.compile(r"«\s*type!\s*\"\s*[\d\s-]{4,12}\"?\s*»?\s*$", re.I)
 MAX_TURNS = 60
 
