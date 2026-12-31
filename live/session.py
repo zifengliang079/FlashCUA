@@ -462,9 +462,10 @@ class Session:
                         for x in self.early: h(*x)
                         self.early.clear()
                     elif len(self.early) > 1000: self.early.pop(0)
-        except ConnectionError: pass
+        except ConnectionError: self.end_reason = getattr(self, "end_reason", None) or "link_closed"
         except Exception as e:
-            import traceback; traceback.print_exc()
+            import traceback; traceback.print_exc(); self.end_reason = getattr(self, "end_reason", None) or "error"
+        self.end_reason = getattr(self, "end_reason", None) or "link_closed"                      # AH-601: why the session ended, kept with its log (the first reason set wins)
         self.closed = True
         try: self.loop.call_soon_threadsafe(self.wake.set)
         except RuntimeError: pass

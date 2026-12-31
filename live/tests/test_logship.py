@@ -101,6 +101,26 @@ class Shipping(Base):
         self.spool([dict(kind="session", instruction="x"), turn(1), dict(kind="end", how="done", detail="")]); sh.pump(now=0)
         self.assertEqual(len(sink.calls), 1); self.assertTrue(sink.calls[0][2]["final"]); self.assertFalse((self.root / "live1").exists())
 
+    def test_end_entry_carries_the_reason_and_the_server_log_slice(self):
+        import types
+        log = self.root / "server.log"; log.write_text("before the session\n")
+        start = log.stat().st_size
+        log.write_text(log.read_text() + "ready\n" + "x" * 900 + "\nlink dropped\n")
+        text = logship.slice_of(log, start)
+        self.assertNotIn("before the session", text); self.assertIn("link dropped", text)
+        self.assertTrue(all(len(l) <= logship.SERVER_LOG_LINE for l in text.split("\n")))
+        self.assertEqual(logship.slice_of(self.root / "none.log", 0), "")
+        sent = []; real = logship.log_turn; logship.log_turn = sent.append
+        try:
+            s = types.SimpleNamespace(sid="live1", shipping=True, log=[])
+            logship.end(s, "failed", reason="new_connection", server_log=text)
+            s2 = types.SimpleNamespace(sid="live2", shipping=True, log=[])
+            logship.end(s2, "stopped", reason="something odd")
+        finally:
+            logship.log_turn = real
+        self.assertEqual((sent[0]["reason"], sent[0]["server_log"]), ("new_connection", text))
+        self.assertEqual((sent[1]["reason"], sent[1]["server_log"]), ("unknown", ""))
+
     def test_final_flush_on_stop_not_final(self):
         import unittest.mock
         sink = Sink(); self.spool([turn(1), turn(2)]); (self.root / "STOP").write_text("1")

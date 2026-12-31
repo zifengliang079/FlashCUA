@@ -19,6 +19,7 @@ LIVE_CANDIDATE_FULL=1 (give the model the candidate's whole profile, resume text
 
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
+import collections
 import json
 import os
 import base64
@@ -98,8 +99,57 @@ UNSEEN = object()                                      # the model server has no
 _print = print
 
 
+STEP_LOG_HEAD, STEP_LOG_TAIL, STEP_LOG_LINE = 100_000, 200_000, 600   # AH-601: what one step may send to the backend: the first and the last characters of its log, one line cut at 600
+
+
+class StepLog:
+    """Every line the agent prints while a step is claimed, kept for the one upload that is made when the step ends (any reason). Lines between steps are not kept.
+    Past the cap the first STEP_LOG_HEAD characters and the last STEP_LOG_TAIL stay, with the number of lines left out between them."""
+
+    def __init__(self):
+        self.lock, self.step_id = threading.Lock(), None
+        self.head, self.tail, self.head_chars, self.tail_chars, self.dropped = [], collections.deque(), 0, 0, 0
+
+    def start(self, step_id):
+        with self.lock:
+            self.step_id = step_id
+            self.head, self.tail, self.head_chars, self.tail_chars, self.dropped = [], collections.deque(), 0, 0, 0
+
+    def add(self, text):
+        with self.lock:
+            if self.step_id is None:
+                return
+            for line in str(text).splitlines() or [""]:
+                line = line[:STEP_LOG_LINE]
+                if self.head_chars < STEP_LOG_HEAD:
+                    self.head.append(line)
+                    self.head_chars += len(line) + 1
+                    continue
+                self.tail.append(line)
+                self.tail_chars += len(line) + 1
+                while self.tail_chars > STEP_LOG_TAIL and self.tail:
+                    self.tail_chars -= len(self.tail.popleft()) + 1
+                    self.dropped += 1
+
+    def take(self):
+        """-> (step id, text, line count, lines left out) and stops keeping; None when no step is being kept (so a step is sent once)."""
+        with self.lock:
+            if self.step_id is None:
+                return None
+            lines = self.head + ([f"... {self.dropped} lines left out ..."] if self.dropped else []) + list(self.tail)
+            out = (self.step_id, "\n".join(lines), len(self.head) + len(self.tail), self.dropped)
+            self.step_id = None
+            self.head, self.tail = [], collections.deque()
+            return out
+
+
+STEP_LOG = StepLog()
+
+
 def print(*args, **kw):                                # every log line starts with the time (agentd.log has no other clock)
-    _print(time.strftime("%H:%M:%S"), *args, **kw)
+    stamp = time.strftime("%H:%M:%S")
+    _print(stamp, *args, **kw)
+    STEP_LOG.add(stamp + " " + " ".join(str(a) for a in args))
 
 
 def load_env(path):
@@ -1510,6 +1560,24 @@ class Agent:
             print(f"step {step['id']}: the result could not be sent; it is kept in {self.outbox.dir} and sent when the backend answers", flush=True)
         self.step_id = None
         print(f"step {step['id']} ({step['kind']}): {result['status']}" + (f" ({result['reason']})" if result.get("reason") else ""), flush=True)
+        self.send_step_log(result["status"] + (f": {result['reason']}" if result.get("reason") else ""))
+
+    def send_step_log(self, reason, offline=False):
+        """AH-601: the step's log lines go to the backend in ONE post (through the outbox, so a backend that is away loses nothing). offline: only write it to the outbox
+        folder, with no network call (the agent is being stopped, agent.sh gives it 5 s). The result of the step never waits for this and never fails on it."""
+        taken = STEP_LOG.take()
+        if not taken:
+            return
+        step_id, text, count, dropped = taken
+        body = {"lines": text, "lineCount": count, "truncated": dropped, "reason": str(reason)[:80], "agent": self.api.name}
+        path = f"/agent/steps/{step_id}/log"
+        try:
+            if offline:
+                self.outbox.put(path, body)
+            else:
+                self.outbox.deliver(self.api, path, body)
+        except Exception as exc:                           # a log must never break a step
+            _print(time.strftime("%H:%M:%S"), f"step {step_id}: the log could not be sent ({type(exc).__name__})", flush=True)
 
     def run_work(self, step):
         """A `work` step (AH-601): the backend's list of small browser units, run one after another with Live. Every finished unit is saved on this Mac at once
@@ -1823,10 +1891,14 @@ class Agent:
                 delay = min(delay * 2, 60)
                 continue
             if step:
+                STEP_LOG.start(step["id"])                      # AH-601: the step's lines are kept from here, for one upload when it ends
                 print(f"claimed step {step['id']} of run {step['runId']}: {step['instruction'][:120]!r} (limit {step['maxSeconds']} s)", flush=True)
-                self.begin(step)                                # a stop is seen from here on, also while the desk is being cleared
-                self.enter_session(step)
-                self.run_step(step)
+                try:
+                    self.begin(step)                            # a stop is seen from here on, also while the desk is being cleared
+                    self.enter_session(step)
+                    self.run_step(step)
+                finally:
+                    self.send_step_log("ended without a report", offline=True)   # only when finish() did not send it already (take() gives it once)
                 polls, since = 0, time.time()
 
 
@@ -1858,6 +1930,7 @@ def main():
         if agent.proc and agent.proc.poll() is None:
             agent.proc.terminate()
         agent.stash()
+        agent.send_step_log("the agent was stopped", offline=True)     # to the outbox on disk only: agent.sh stop gives this 5 s
         agent.board.clear()
         raise SystemExit(0)
 

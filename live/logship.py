@@ -81,12 +81,26 @@ def turn(s, rec):
     else: emit()
 
 
-def end(s, how=None, detail=""):
-    """Session end (after the dumps are done): how it ended, from the last command unless said."""
+END_REASONS = ("link_closed", "new_connection", "error", "shutdown", "idle")
+SERVER_LOG_CHARS, SERVER_LOG_LINE = 20_000, 400                  # AH-601: the server's own lines written during one session, last part only
+
+
+def slice_of(path, start):
+    """The text written to the server log since byte `start`, lines cut at SERVER_LOG_LINE and the last SERVER_LOG_CHARS kept; "" when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, int(start))); data = f.read().decode("utf-8", "replace")
+    except (OSError, ValueError):
+        return ""
+    return "\n".join(l[:SERVER_LOG_LINE] for l in data.splitlines())[-SERVER_LOG_CHARS:]
+
+
+def end(s, how=None, detail="", reason=None, server_log=""):
+    """Session end (after the dumps are done): how it ended, from the last command unless said. reason: why the server closed it (END_REASONS, else "unknown")."""
     if not getattr(s, "shipping", False): return
     last = next((x.get("text", "") for x in reversed(s.log) if "text" in x and "thought" in x), "")
     if not how: how = "done" if re.search(r"(^|[>«])done!", last) else "failed" if re.search(r"(^|[>«])fail!", last) else "needs_human" if "needs human" in last.lower() else "stopped"
-    log_turn(dict(session_id=s.sid, kind="end", how=how, detail=detail or last[:300])); s.shipping = False
+    log_turn(dict(session_id=s.sid, kind="end", how=how, detail=detail or last[:300], reason=reason if reason in END_REASONS else "unknown", server_log=server_log or "")); s.shipping = False
 
 
 # ---- the shipper

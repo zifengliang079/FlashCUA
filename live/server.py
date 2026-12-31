@@ -132,18 +132,21 @@ async def main(run, argv):
                 print("Speech recognition unavailable", flush=True)
                 ears = None
             beat = asyncio.create_task(touch(run / "active", s))
+            try: log_from = (run / "server.log").stat().st_size                         # AH-601: what this server writes from here on belongs to this session
+            except OSError: log_from = 0
             async def newest():                                                        # a new connection (it knows the key) takes over: the old one may be dead without having said so
                 while links.empty() and not s.closed: await asyncio.sleep(.02)
+                if not s.closed: s.end_reason = getattr(s, "end_reason", None) or "new_connection"
                 s.closed = True; s.wake.set()
             over = asyncio.create_task(newest())
             how = ""
             try: await s.run()
             except Exception:
-                import traceback; traceback.print_exc(); s.closed = True; how = "failed"
+                import traceback; traceback.print_exc(); s.end_reason = getattr(s, "end_reason", None) or "error"; s.closed = True; how = "failed"
             beat.cancel(); over.cancel()
             if ears: ears.cancel()
             if s.dumping: await asyncio.gather(*s.dumping, return_exceptions=True)
-            logship.end(s, how or None)                                                # (the end entry of the session log)
+            logship.end(s, how or None, reason=getattr(s, "end_reason", None), server_log=logship.slice_of(run / "server.log", log_from))      # (the end entry of the session log)
             # Only complete logs may be picked up by the launcher.
             log = run / f"session{k:05d}.json"
             if impl is not session and o.get("timestamp_logs"):
