@@ -85,8 +85,16 @@ def clean_units(raw):
     return units[:MAX_UNITS]
 
 
+# A unit that ended because the model stopped acting (not because the page was hard): two of these in a row means the model is unhealthy, not the companies.
+STALLED_PREFIXES = ("stuck: no new action", "stuck: ended without a result")
+
+
+def stalled(row):
+    return str(row.get("text") or "").startswith(STALLED_PREFIXES)
+
+
 def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time):
-    """Run every unit that has no result yet; -> why it ended: "finished", "stopped" or "time".
+    """Run every unit that has no result yet; -> why it ended: "finished", "stopped", "time" or "unhealthy" (rules.stopAfterStuck units in a row ended because the model stopped acting).
 
     run_unit(unit) -> {status, text}; status "stopped" means the person stopped it mid-unit, and that unit is not saved (it runs again next time).
     A failed unit runs once more (rules.retries); one that needs a person (a CAPTCHA) is saved as it is and the loop carries on with the next.
@@ -94,7 +102,8 @@ def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time)
     """
     retries = max(0, min(2, int(rules.get("retries", 1) or 0)))
     limit = rules.get("stopAfterSeconds")
-    began, handled = clock(), 0
+    began, handled, in_a_row = clock(), 0, 0
+    stuck_limit = max(0, int(rules.get("stopAfterStuck", 0) or 0))
     have = store.results()
     for unit in units:
         if unit["id"] in have:
@@ -120,6 +129,10 @@ def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time)
         store.add(row)
         have[unit["id"]] = row
         handled += 1
+        in_a_row = in_a_row + 1 if stalled(row) else 0
+        if stuck_limit and in_a_row >= stuck_limit:
+            progress(f"the model looks stuck: {in_a_row} units in a row ended with no new action")
+            return "unhealthy"
         if handled % PROGRESS_EVERY == 0:
             progress(f"progress: {len(have)}/{len(units)} units")
     return "finished"

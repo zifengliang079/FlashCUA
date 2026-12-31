@@ -48,6 +48,23 @@ class Loop(unittest.TestCase):
         self.assertEqual(seen, ["u4", "u5"])
         self.assertEqual(len(again.results()), 5)
 
+    def test_units_in_a_row_that_the_model_stalled_on_end_the_work_as_unhealthy(self):
+        stall = {"status": "needs_human", "text": "stuck: no new action for 90 s after 8 actions. Last: «noop!» closed"}
+        seen = []
+        why, notes = self.go(units(6), lambda u: seen.append(u["id"]) or stall, rules={"stopAfterStuck": 2})
+        self.assertEqual((why, seen), ("unhealthy", ["u1", "u2"]))
+        self.assertEqual(len(self.store.results()), 2)                       # both are kept and uploaded; the other four are left for the next run
+        self.assertTrue(any("model looks stuck" in n for n in notes))
+
+    def test_a_good_unit_between_stalls_resets_the_count_and_a_hard_page_is_not_a_stall(self):
+        stall = {"status": "needs_human", "text": "stuck: no new action for 90 s after 8 actions."}
+        hard = {"status": "needs_human", "text": "stuck: repeating the same attempts, after 9 actions."}
+        replies = iter([stall, {"status": "done", "text": "{}"}, stall, hard, hard, hard])
+        why, _ = self.go(units(6), lambda u: next(replies), rules={"stopAfterStuck": 2})
+        self.assertEqual(why, "finished")
+        why, _ = self.go(units(3), lambda u: stall, rules={})                 # no rule, no breaker
+        self.assertEqual(why, "finished")
+
     def test_a_failed_unit_runs_once_more_and_a_unit_that_needs_a_person_is_kept_and_passed_over(self):
         tries = {"u1": 0}
 
