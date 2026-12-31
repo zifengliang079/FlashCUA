@@ -132,7 +132,7 @@ impl Link {
             let mut tick = tokio::time::interval(Duration::from_millis(2)); tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             loop {
                 tokio::select! { biased;
-                    d = c.read_datagram() => match d { Ok(d) => s.packet(d, &u, &b), Err(_) => { s.inbox.lock().unwrap().closed = true; s.bell.notify_all(); return } },
+                    d = c.read_datagram() => match d { Ok(d) => s.packet(d, &u, &b), Err(e) => { println!("link closed: {e}"); s.inbox.lock().unwrap().closed = true; s.bell.notify_all(); return } },    // AH-601: why the connection ended (timed out, reset, closed by the peer ...): the agent log keeps this line
                     _ = tick.tick() => s.ask(&u, c.rtt()),
                 }
             }
