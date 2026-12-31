@@ -56,6 +56,11 @@ class Loop(unittest.TestCase):
         self.assertEqual(len(self.store.results()), 2)                       # both are kept and uploaded; the other four are left for the next run
         self.assertTrue(any("model looks stuck" in n for n in notes))
 
+    def test_a_closed_model_connection_counts_as_a_stall(self):
+        shut = {"status": "needs_human", "text": "stuck: the connection to the model closed after 8 actions. Last: «noop!»"}
+        why, _ = self.go(units(5), lambda u: shut, rules={"stopAfterStuck": 2})
+        self.assertEqual(why, "unhealthy")
+
     def test_a_good_unit_between_stalls_resets_the_count_and_a_hard_page_is_not_a_stall(self):
         stall = {"status": "needs_human", "text": "stuck: no new action for 90 s after 8 actions."}
         hard = {"status": "needs_human", "text": "stuck: repeating the same attempts, after 9 actions."}

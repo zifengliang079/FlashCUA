@@ -48,6 +48,10 @@ class Outcome(unittest.TestCase):
 
     def test_stalled_is_stuck(self):
         self.assertEqual(agentd.outcome(None, "", False, acted=1, stalled=True)["status"], "needs_human")
+        o = agentd.outcome(None, "", False, acted=8, last=["noop"], closed=True)
+        self.assertEqual(o["status"], "needs_human")
+        self.assertIn("stuck: the connection to the model closed after 8 actions", o["text"])
+        self.assertEqual(agentd.outcome(None, "", False, acted=0, closed=True)["status"], "failed")      # nothing was done yet: it is tried again
 
     def test_no_result_without_actions_is_a_failure(self):
         self.assertEqual(agentd.outcome(None, "", False, tail="could not connect")["status"], "failed")

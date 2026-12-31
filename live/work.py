@@ -86,7 +86,7 @@ def clean_units(raw):
 
 
 # A unit that ended because the model stopped acting (not because the page was hard): two of these in a row means the model is unhealthy, not the companies.
-STALLED_PREFIXES = ("stuck: no new action", "stuck: ended without a result")
+STALLED_PREFIXES = ("stuck: no new action", "stuck: ended without a result", "stuck: the connection to the model closed")
 
 
 def stalled(row):

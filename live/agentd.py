@@ -440,9 +440,9 @@ def reason_of(text):
     return next((name for name, words in REASONS if any(w in low for w in words)), "other")
 
 
-def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, blocked=None):
+def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, blocked=None, closed=False):
     """What is reported for a finished step: status and text, and for a step that needs a person or has warnings, the details that go with them."""
-    if stalled:                                            # Live ends itself 1.5 s after a real done!: a run that sat idle for STALL_SECONDS never said one, even if its thinking quoted one
+    if stalled or closed:                                  # Live ends itself 1.5 s after a real done!: a run that sat idle for STALL_SECONDS (or lost its model connection) never said one, even if its thinking quoted one
         kind, text = None, ""
     text, deferred, warnings, optional = split_tails(text, optional=True)
     fields = form_fields(deferred, optional) if kind == "done" else []
@@ -458,9 +458,11 @@ def outcome(kind, text, stopped, tail="", acted=0, last=(), stalled=False, block
         text = (f"a human check (CAPTCHA) keeps coming up and could not be passed, after {acted} actions." if blocked == "captcha"
                 else f"stuck: the model asked a question that nobody can answer, after {acted} actions." if blocked == "asked"
                 else f"stuck: repeating the same attempts, after {acted} actions.") + (f" Last: {last[-1]}" if last else "")
-    elif stalled or acted >= STUCK_ACTIONS:
+    elif stalled or acted >= STUCK_ACTIONS or (closed and acted):
         status = "needs_human"
-        text = f"stuck: no new action for {STALL_SECONDS} s after {acted} actions." if stalled else f"stuck: ended without a result after {acted} actions (time limit, or the connection was lost)."
+        text = (f"stuck: no new action for {STALL_SECONDS} s after {acted} actions." if stalled
+                else f"stuck: the connection to the model closed after {acted} actions." if closed
+                else f"stuck: ended without a result after {acted} actions (time limit, or the connection was lost).")
         text += f" Last: {last[-1]}" if last else ""
     else:
         status, text = "failed", "Ended without a result (time limit, or the connection was lost)." + (f" Live said: {tail}" if tail else "")
@@ -1624,7 +1626,7 @@ class Agent:
         reporter = self.reporter = TurnReporter(self.api, self.outbox, step["id"], sid, self.api.name, self.request_stop)
         reporter.start()
         lines, last_post, proc = [], 0.0, None
-        pulse = {"at": None, "stalled": False, "blocked": None, "asked": False}  # when the latest action came (None before the first), whether it was too long ago, and whether circling() ended the run
+        pulse = {"at": None, "stalled": False, "blocked": None, "asked": False, "closed": False}  # when the latest action came (None before the first), whether it was too long ago, and whether circling() ended the run
         waited = time.time()
         with self.desk:                                        # the desk is ready before Live looks at it
             pass
@@ -1685,6 +1687,10 @@ class Agent:
                         reporter.saw_action(int(seen.group(1)))
                     if line.strip():
                         print(f"  live: {line.strip()[:160]}", flush=True)           # `agent.sh log -f` shows what Live is doing
+                    if line.strip() == "closed" and not pulse["closed"] and not self.stopped and not any(END.search(x) or END_BARE.search(x) for x in lines):
+                        pulse["closed"] = True                 # Live's session to the model closed with no done!/fail!: waiting STALL_SECONDS would only burn model time (runs 110, 114, 115)
+                        print(f"step {step['id']}: the connection to the model closed after {actions} actions, ending it", flush=True)
+                        proc.terminate()
                     if line.startswith("connected in"):
                         self.post(f"/agent/steps/{step['id']}/events", {"text": "connected to the model, waiting for its first action"})
                     m = ACTION.match(line)
@@ -1713,7 +1719,7 @@ class Agent:
                   f"result {kind or 'none'}{', stop was requested' if self.stopped else ''}", flush=True)
             if actions and not kind and not self.stopped:
                 print(f"step {step['id']}: the model acted but never finished; if nothing happened on screen, check Live's permissions line above", flush=True)
-            result = outcome(*parse_end(lines), self.stopped, tail_of(lines), actions, last_turns(lines), pulse["stalled"], pulse["blocked"])
+            result = outcome(*parse_end(lines), self.stopped, tail_of(lines), actions, last_turns(lines), pulse["stalled"], pulse["blocked"], pulse["closed"])
             trip = reporter.median_rtt()
             if self.stopped:
                 self.stop_done.wait(8)                         # Live is gone and the keys are let go before the step is reported as stopped
