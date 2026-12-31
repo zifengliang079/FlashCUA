@@ -41,6 +41,7 @@ import replycheck                                           # AH-604: the answer
 import secretspan                                            # AH-604: turns that hold a one-time code are reported by number and time only
 import work                                                  # AH-601: a step of many small browser units, run here and uploaded once
 
+import pageread                                              # AH-601: a page read by its link with no model (the text is sent to the backend, which reads it)
 ROOT = Path(__file__).resolve().parent.parent
 END = re.compile(r'\b(done|fail)!"((?:[^"\\]|\\.)*)"')
 END_BARE = re.compile(r'«(done|fail)!([^"»][^»]*)»')       # the model sometimes leaves the quotes out: «done!Berlin is the largest.»
@@ -1679,6 +1680,8 @@ class Agent:
                 result = {**result, "text": "Finished, but the model did not say which fields it filled in or left out. Check the form."}
             self.finish(step, result, scrub)
         finally:
+            if unit.get("kind") == "page":                     # a link to read: no model, the page text goes to the backend
+                return pageread.read_page(unit["url"], browser=BROWSERS[0], links=bool(unit.get("links")), gap=unit.get("gap"))
             if clips:
                 self.board.clear()                             # whatever ended the step, a candidate's text does not stay on the clipboard
 

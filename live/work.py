@@ -17,6 +17,8 @@ PROGRESS_EVERY = 5                                     # units between two progr
 MAX_UNITS, MAX_INSTRUCTION = 100, 1500                 # what the backend may send in one step
 STATUSES = ("done", "failed", "needs_human", "skipped")
 UNIT_TEXT = 4000
+LINK_TEXT = 400000                                      # a `page` unit that asks for its links (a search page) may return its source
+PAGE_TEXT = 60000                                       # a `page` unit (a link to read, no model) returns the page text
 
 
 def folder_of(work_id):
@@ -74,14 +76,28 @@ def prune(root=None, max_age=KEEP_SECONDS, clock=time.time):
 
 
 def clean_units(raw):
-    """The units of a step that are usable: [{id, instruction, maxSeconds}]. One without an id or an instruction is dropped, a long one is cut; at most MAX_UNITS."""
+    """The units of a step that are usable: [{id, instruction, maxSeconds}] for a model unit, [{id, kind: "page", url, maxSeconds}] for a page to read with no model.
+    One without an id, or with neither an instruction nor a link, is dropped; a long instruction is cut; at most MAX_UNITS."""
     units = []
     for unit in raw if isinstance(raw, list) else []:
-        if not isinstance(unit, dict) or unit.get("id") in (None, "") or not str(unit.get("instruction") or "").strip():
+        if not isinstance(unit, dict) or unit.get("id") in (None, ""):
             continue
         seconds = unit.get("maxSeconds")
-        units.append({"id": str(unit["id"]), "instruction": str(unit["instruction"]).strip()[:MAX_INSTRUCTION],
-                      "maxSeconds": int(seconds) if isinstance(seconds, (int, float)) and 30 <= seconds <= 900 else 300})
+        secs = int(seconds) if isinstance(seconds, (int, float)) and 30 <= seconds <= 900 else 300
+        if unit.get("kind") == "page":
+            url = str(unit.get("url") or "").strip()
+            if re.match(r"^https?://\S+$", url):
+                row = {"id": str(unit["id"]), "kind": "page", "url": url[:2000], "instruction": "", "maxSeconds": secs}
+                if unit.get("links") is True:
+                    row["links"] = True
+                gap = unit.get("gap")
+                if isinstance(gap, list) and len(gap) == 2 and all(isinstance(x, (int, float)) and 0 <= x <= 10 for x in gap):
+                    row["gap"] = [gap[0], gap[1]]
+                units.append(row)
+            continue
+        if not str(unit.get("instruction") or "").strip():
+            continue
+        units.append({"id": str(unit["id"]), "instruction": str(unit["instruction"]).strip()[:MAX_INSTRUCTION], "maxSeconds": secs})
     return units[:MAX_UNITS]
 
 
@@ -122,7 +138,7 @@ def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time)
             if status == "failed" and attempts <= retries and not stopped():
                 continue
             break
-        row = {"id": unit["id"], "status": status if status in STATUSES else "failed", "text": str(done.get("text") or "")[:UNIT_TEXT],
+        row = {"id": unit["id"], "status": status if status in STATUSES else "failed", "text": str(done.get("text") or "")[:(LINK_TEXT if unit.get("links") else PAGE_TEXT) if unit.get("kind") == "page" else UNIT_TEXT],
                "seconds": round(clock() - started, 1), "startedAt": started, "endedAt": clock(), "attempts": attempts}
         if done.get("reason"):
             row["reason"] = str(done["reason"])[:40]
