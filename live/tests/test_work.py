@@ -33,9 +33,9 @@ class Loop(unittest.TestCase):
         self.addCleanup(self.tmp.cleanup)
         self.store = work.WorkStore("run7", root=self.tmp.name)
 
-    def go(self, us, run_unit, rules=None, stopped=lambda: False, clock=None):
+    def go(self, us, run_unit, rules=None, stopped=lambda: False, clock=None, flush=None):
         notes = []
-        why = work.run_units(us, rules or {}, self.store, run_unit, stopped, notes.append, **({"clock": clock} if clock else {}))
+        why = work.run_units(us, rules or {}, self.store, run_unit, stopped, notes.append, **({"clock": clock} if clock else {}), **({"flush": flush} if flush else {}))
         return why, notes
 
     def test_every_unit_is_saved_as_it_finishes_and_a_restart_skips_the_saved_ones(self):
@@ -103,6 +103,31 @@ class Loop(unittest.TestCase):
             return {"status": "done", "text": ""}
         why, _ = self.go(units(5), run, rules={"stopAfterSeconds": 250}, clock=lambda: now["t"])
         self.assertEqual((why, len(self.store.results())), ("time", 3))
+
+    def test_a_batch_is_flushed_every_n_units_finished_and_never_when_the_backend_did_not_ask(self):
+        flushed = []
+        why, _ = self.go(units(12), lambda u: {"status": "done", "text": ""}, rules={"uploadEvery": 5}, flush=lambda: flushed.append(len(self.store.results())))
+        self.assertEqual((why, flushed), ("finished", [5, 10]))               # 12 units: batches at 5 and 10, the last 2 go in the last upload
+        flushed.clear()
+        self.go(units(4), lambda u: {"status": "done", "text": ""}, rules={}, flush=lambda: flushed.append(1))
+        self.assertEqual(flushed, [])
+        self.assertEqual([work.upload_every({"uploadEvery": n}) for n in (0, 1, 5, 99, "5", True, None)], [0, 1, 5, 20, 0, 0, 0])
+
+    def test_a_flush_that_raises_never_stops_the_reading(self):
+        def boom():
+            raise RuntimeError("no network")
+        why, _ = self.go(units(6), lambda u: {"status": "done", "text": ""}, rules={"uploadEvery": 2}, flush=boom)
+        self.assertEqual((why, len(self.store.results())), ("finished", 6))
+
+    def test_a_stop_after_a_batch_keeps_the_batch_and_the_upload_skips_what_was_sent(self):
+        calls = {"n": 0}
+        def stopped():
+            calls["n"] += 1
+            return calls["n"] > 3                                              # stop before the 4th unit
+        why, _ = self.go(units(6), lambda u: {"status": "done", "text": ""}, rules={"uploadEvery": 2}, stopped=stopped, flush=lambda: None)
+        self.assertEqual(why, "stopped")
+        body = work.upload_body("run7", units(6), self.store, "stopped", skip={"u1", "u2"})
+        self.assertEqual([r["id"] for r in body["results"]], ["u3"])
 
     def test_progress_is_reported_every_five_units(self):
         _, notes = self.go(units(11), lambda u: {"status": "done", "text": ""})
@@ -199,6 +224,41 @@ class WorkStep(unittest.TestCase):
         sent = [c for c in api.calls if c[0].endswith("/work")][0][1]["results"]
         self.assertEqual([r["id"] for r in sent], ["u1", "u2", "u3"])
         self.assertEqual(sent[0]["text"], "old")
+
+    def batch_step(self, n, every=5):
+        return {**self.step, "work": {"workId": "4", "units": units(n), "rules": {"retries": 1, **({"uploadEvery": every} if every else {})}}}
+
+    def test_the_pages_go_in_batches_as_they_are_read_and_the_last_upload_carries_the_rest(self):
+        api = Api()
+        a = self.agent(api)
+        a.run_step(self.batch_step(12))
+        posts = [c[1] for c in api.calls if c[0] == "/agent/steps/9/work"]
+        self.assertEqual([(b["reason"], [r["id"] for r in b["results"]]) for b in posts],
+                         [("partial", ["u1", "u2", "u3", "u4", "u5"]), ("partial", ["u6", "u7", "u8", "u9", "u10"]), ("finished", ["u11", "u12"])])
+        self.assertEqual(self.done[0]["status"], "done")
+        self.assertFalse(work.folder_of("4").exists())
+
+    def test_a_batch_that_cannot_be_sent_switches_batches_off_and_the_last_upload_carries_everything_not_sent(self):
+        api, sent = Api(), []
+        a = self.agent(api)
+        def post(path, body, retries=1):
+            sent.append((body.get("reason"), [r["id"] for r in body.get("results", [])]))
+            return None if body.get("reason") == "partial" and sum(1 for x in sent if x[0] == "partial") == 2 else {}      # the 2nd batch fails
+        a.post = post                                                          # type: ignore[method-assign]
+        a.run_step(self.batch_step(12))
+        posts = [x for x in sent if x[0]]
+        self.assertEqual(posts[0], ("partial", ["u1", "u2", "u3", "u4", "u5"]))
+        self.assertEqual(posts[1], ("partial", ["u6", "u7", "u8", "u9", "u10"]))          # tried once, failed
+        self.assertEqual(posts[2], ("finished", ["u6", "u7", "u8", "u9", "u10", "u11", "u12"]))   # no third batch: the last upload has all that was not sent
+        self.assertEqual(len(posts), 3)
+        self.assertEqual(self.done[0]["status"], "done")
+
+    def test_without_the_backends_rule_there_is_one_upload_at_the_end(self):
+        api = Api()
+        a = self.agent(api)
+        a.run_step(self.batch_step(12, every=0))
+        posts = [c[1] for c in api.calls if c[0] == "/agent/steps/9/work"]
+        self.assertEqual([(b["reason"], len(b["results"])) for b in posts], [("finished", 12)])
 
     def test_a_work_step_with_no_usable_unit_fails_at_once(self):
         a = self.agent(Api())

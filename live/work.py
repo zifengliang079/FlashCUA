@@ -115,18 +115,26 @@ def stalled(row):
     return str(row.get("text") or "").startswith(STALLED_PREFIXES)
 
 
-def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time):
+def upload_every(rules):
+    """How many finished units make a batch (rules.uploadEvery, 1 to 20); 0 = no batches, everything goes in the last upload. Only the backend asks for batches."""
+    n = rules.get("uploadEvery") if isinstance(rules, dict) else 0
+    return max(1, min(20, int(n))) if isinstance(n, (int, float)) and not isinstance(n, bool) and n >= 1 else 0
+
+
+def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time, flush=None):
     """Run every unit that has no result yet; -> why it ended: "finished", "stopped", "time" or "unhealthy" (rules.stopAfterStuck units in a row ended because the model stopped acting).
 
     run_unit(unit) -> {status, text}; status "stopped" means the person stopped it mid-unit, and that unit is not saved (it runs again next time).
     A failed unit runs once more (rules.retries); one that needs a person (a CAPTCHA) is saved as it is and the loop carries on with the next.
     stopped() -> bool is asked before each unit; progress(text) is called every PROGRESS_EVERY units.
+    flush() is called after every rules.uploadEvery units finished in this call (a batch to send); it may fail, the loop never does.
     """
     retries = max(0, min(2, int(rules.get("retries", 1) or 0)))
     limit = rules.get("stopAfterSeconds")
     began, handled, in_a_row = clock(), 0, 0
     stuck_limit = max(0, int(rules.get("stopAfterStuck", 0) or 0))
     have = store.results()
+    every = upload_every(rules)
     for unit in units:
         if unit["id"] in have:
             continue
@@ -157,13 +165,18 @@ def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time)
             return "unhealthy"
         if handled % PROGRESS_EVERY == 0:
             progress(f"progress: {len(have)}/{len(units)} units")
+        if flush and every and handled % every == 0:
+            try:
+                flush()
+            except Exception:                                                    # a batch that cannot be sent never stops the reading: the last upload carries it
+                pass
     return "finished"
 
 
-def upload_body(work_id, units, store, reason):
-    """What is posted to the backend: the saved result of every unit that has one, in the order the units came. A unit with none is left out and sent again later."""
+def upload_body(work_id, units, store, reason, skip=()):
+    """What is posted to the backend: the saved result of every unit that has one, in the order the units came, except the ids in `skip` (already sent in a batch). A unit with none is left out and sent again later."""
     have = store.results()
-    return {"workId": str(work_id), "reason": reason, "results": [have[u["id"]] for u in units if u["id"] in have]}
+    return {"workId": str(work_id), "reason": reason, "results": [have[u["id"]] for u in units if u["id"] in have and u["id"] not in skip]}
 
 
 def summary(units, store, reason):

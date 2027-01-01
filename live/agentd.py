@@ -1582,7 +1582,7 @@ class Agent:
 
     def run_work(self, step):
         """A `work` step (AH-601): the backend's list of small browser units, run one after another with Live. Every finished unit is saved on this Mac at once
-        (a restart, or the same work sent again, carries on from the first unit without a result) and everything is uploaded in ONE post when the list is done,
+        (a restart, or the same work sent again, carries on from the first unit without a result) and everything is uploaded when the list is done (in batches as it goes when the backend asks for them, rules.uploadEvery, then one last post with the rest),
         a stop was asked for or the time is up; only then is the local copy deleted. The backend keeps the permanent copy and does the parsing and the logic."""
         spec = step.get("work") if isinstance(step.get("work"), dict) else {}
         rules = spec.get("rules") if isinstance(spec.get("rules"), dict) else {}
@@ -1603,8 +1603,22 @@ class Agent:
             result, scrub = self.run_live({**base, "kind": "task", "instruction": unit["instruction"], "maxSeconds": unit["maxSeconds"], **({"pace": unit["pace"]} if unit.get("pace") else {})})
             return {"status": result["status"], "text": scrub(str(result.get("text") or "")), "reason": result.get("reason")}
 
-        reason = work.run_units(units, rules, store, run_unit, lambda: self.stopped, lambda text: self.post(f"/agent/steps/{step['id']}/events", {"text": text}))
-        sent = self.post(f"/agent/steps/{step['id']}/work", work.upload_body(work_id, units, store, reason), retries=5)
+        path, sent_ids, batches = f"/agent/steps/{step['id']}/work", set(), {"on": True}
+
+        def flush():                                           # AH-601-13: the backend asked for batches: each one goes as soon as it is read, so nothing waits for the end
+            if not batches["on"]:
+                return
+            body = work.upload_body(work_id, units, store, "partial", skip=sent_ids)
+            if not body["results"]:
+                return
+            if self.post(path, body, retries=2) is None:       # not sent: no more batches for this step (they would slow the reading); the last upload carries everything not sent
+                batches["on"] = False
+                print(f"step {step['id']}: a batch could not be sent; the rest goes in the last upload", flush=True)
+                return
+            sent_ids.update(r["id"] for r in body["results"])
+
+        reason = work.run_units(units, rules, store, run_unit, lambda: self.stopped, lambda text: self.post(f"/agent/steps/{step['id']}/events", {"text": text}), flush=flush)
+        sent = self.post(path, work.upload_body(work_id, units, store, reason, skip=sent_ids), retries=5)
         if sent is None:                                       # not uploaded: the folder stays, and the backend sends the same work again
             return self.finish(step, {"status": "failed", "text": f"The work ended ({reason}) but the upload failed; the results are kept on this Mac."})
         text = work.summary(units, store, reason)
