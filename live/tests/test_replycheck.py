@@ -62,6 +62,21 @@ class Repair(unittest.TestCase):
         self.assertIsNone(rc.repair(None))
 
 
+class Human(unittest.TestCase):
+    DONE = '«done!"Read 3 jobs: 1) A — B; https://x.com/a 2) "C" — D; https://x.com/b | WARNINGS: check the date"»'
+
+    def test_last_done_goes_with_the_failure(self):
+        h = rc.human(self.DONE)
+        self.assertIsNone(rc.check(h)); self.assertTrue(h.startswith('«fail!"human: invalid format | last done: Read 3 jobs'))
+        self.assertIn('\\"C\\"', h); self.assertNotIn("WARNINGS", h)
+
+    def test_without_a_done_it_is_the_plain_failure(self):
+        for x in ("", None, "«click!1,2»", "Now exact one command."): self.assertEqual(rc.human(x), rc.HUMAN)
+
+    def test_long_text_is_cut(self):
+        h = rc.human('«done!"' + "x" * 9000 + '"»'); self.assertIsNone(rc.check(h)); self.assertLess(len(h), rc.LAST_DONE_MAX + 100)
+
+
 class Retry(unittest.TestCase):
     OK, BAD = "«click!200,300»", "I will click the button now."
 

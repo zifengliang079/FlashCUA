@@ -678,7 +678,7 @@ class Session:
 
     async def _generate_turn(self, f, say, heard, small, t_turn):
         if self.o.get("inject_replies"): self.inject = [str(x) for x in self.o.pop("inject_replies")][:6]       # (test only, AH-604-6: the first replies of the session are these instead of the model's; the check, the retries and the log are the real ones. The options come in a message after the session starts)
-        c, redo, attempt, rejected, hint, forced, halted = self.ctx, 0, 1, [], "", False, False             # (a reply that is not exactly one command is asked for again, in this turn: replycheck)
+        c, redo, attempt, rejected, hint, forced, halted, last_done = self.ctx, 0, 1, [], "", False, False, ""             # (a reply that is not exactly one command is asked for again, in this turn: replycheck)
         while True:
             t_p = now(); stamp = self.stamp(f); ids, at, _ = c.prompt(len(c.turns), c.cut, f, say, (stamp + hint).strip()); ids = self._forced(ids) if forced else ids; test_reply = bool(self.inject); gen = self._canned(self.inject.pop(0), forced) if test_reply else self._request(ids, at, int(self.o.get("max_tokens", 1500))); text, toks, t_first, again = "", [], 0, False
             async for out in gen:
@@ -693,9 +693,10 @@ class Session:
                 why = None if self.stopped else replycheck.check(act[3])
                 if why is not None and not self.stopped and (fixed := replycheck.repair(act[3])) is not None: act[3], why = fixed, None        # (a done! whose only fault is a quote inside its text is kept, with the quote escaped)                           # (the program found in the answer: a few characters, once per answer)
                 if why is None: break
+                last_done = act[3] if "done!" in act[3] else last_done                            # (the last refused done! goes with the failure: replycheck.human)
                 rejected.append(dict(attempt=attempt, text=((("«" if forced else c.lead) + text if c.effort == "off" or forced else text.partition(c.mark)[2]) or text)[:600], why=why, **({"test": True} if test_reply else {})))
                 act[3] = ""; act[2] = True; self._send(); step = replycheck.action(attempt, why); attempt += 1       # (nothing of it was carried out: only a command that is complete goes to the Mac)
-                if step == "human": halted = True; self.n += 1; self.acts.append([self.n, f.n if f else self.used, True, replycheck.HUMAN]); act = self.acts[-1]; del self.acts[:-4]; self._send(); break
+                if step == "human": halted = True; self.n += 1; self.acts.append([self.n, f.n if f else self.used, True, replycheck.human(last_done)]); act = self.acts[-1]; del self.acts[:-4]; self._send(); break
                 hint, forced = " " + replycheck.REMINDER, step == "force" and self._forced() is True
                 if (g := self.latest) is not None and f is not None and g.n > f.n:                  # the newest screenshot
                     f = g; self.used = f.n; small = self.loop.run_in_executor(None, self._shrink, f, None if f.raw is not None else f.item["pixel_values"].data) if self.small and f.item is not None else None

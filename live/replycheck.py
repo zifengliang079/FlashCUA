@@ -21,6 +21,20 @@ def check(reply):
     return "more than one command" if len(steps) > 1 else ril.problem(steps[0])         # (type!"a">type!"b" is two text steps)
 
 
+LAST_DONE_MAX = 3500                                          # (characters of the last refused done! that go with the failure: the unit text the backend reads is cut at 4000)
+TAILS = re.compile(r"\s*\|\s*(NEEDS HUMAN|WARNINGS|OPTIONAL)\s*:.*$", re.I | re.S)
+
+
+def human(last_done):
+    """The reply that ends a step after three refused replies. Without a done! among them it is HUMAN. When the last refused reply was a complete done! (run 132: ten jobs lost), that text goes with the failure:
+    fail!"human: invalid format | last done: <the text>"; the backend reads it (a person is not needed for a reply that only has the wrong form). -> a reply that passes check()"""
+    m = re.search(r'done!\s*"(.*?)"?\s*»?\s*$', last_done or "", re.S)
+    text = TAILS.sub("", (m.group(1) if m else "").replace('\\"', '"')).strip()[:LAST_DONE_MAX]
+    if not text: return HUMAN
+    reply = '«fail!"human: invalid format | last done: ' + text.replace("\\", "\\\\").replace('"', '\\"') + '"»'
+    return reply if check(reply) is None else HUMAN
+
+
 def repair(reply):
     """-> the reply with its quotes escaped when its ONLY fault is an unescaped quote inside the text of a done!/fail!/answer! (run 132: a complete done! with 10 jobs was thrown away over one quote); else None.
     Only a reply with a single command is repaired, so two commands are never joined into one text; the repaired reply must pass check()."""
