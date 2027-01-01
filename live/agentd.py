@@ -1598,6 +1598,8 @@ class Agent:
         print(f"step {step['id']}: work {work_id}: {len(units)} units, {kept} already done on this Mac", flush=True)
 
         def run_unit(unit):
+            if unit.get("kind") == "page":                     # a link to read: no model, the page text goes to the backend
+                return pageread.read_page(unit["url"], browser=BROWSERS[0], links=bool(unit.get("links")), gap=unit.get("gap"))
             result, scrub = self.run_live({**base, "kind": "task", "instruction": unit["instruction"], "maxSeconds": unit["maxSeconds"]})
             return {"status": result["status"], "text": scrub(str(result.get("text") or "")), "reason": result.get("reason")}
 
@@ -1680,8 +1682,6 @@ class Agent:
                 result = {**result, "text": "Finished, but the model did not say which fields it filled in or left out. Check the form."}
             self.finish(step, result, scrub)
         finally:
-            if unit.get("kind") == "page":                     # a link to read: no model, the page text goes to the backend
-                return pageread.read_page(unit["url"], browser=BROWSERS[0], links=bool(unit.get("links")), gap=unit.get("gap"))
             if clips:
                 self.board.clear()                             # whatever ended the step, a candidate's text does not stay on the clipboard
 

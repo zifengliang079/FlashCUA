@@ -1,0 +1,42 @@
+"""python3 -m unittest live/tests/test_page_route.py   (AH-601: a `page` unit of a work step goes to pageread and never to Live; run 135: the branch sat in the wrong function and a model read the job pages)"""
+import sys
+import tempfile
+import unittest
+import warnings
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import agentd  # noqa: E402
+import work  # noqa: E402
+
+_Real = work.WorkStore
+UNITS = [{"id": "job-55", "url": "https://hiringcafe.com/job/a", "kind": "page", "maxSeconds": 90},
+         {"id": "job-56", "url": "https://hiringcafe.com/job/b", "kind": "page", "maxSeconds": 90}]
+
+
+class PageRoute(unittest.TestCase):
+    def test_page_units_never_reach_live(self):
+        tmp, live_calls, posted, finished = tempfile.mkdtemp(), [], [], []
+        me = SimpleNamespace(stopped=False, api=SimpleNamespace(name="mini"), show=lambda step: step, stop_fields=lambda: {},
+                             post=lambda path, body, retries=1: posted.append((path, body)) or {"ok": True},
+                             finish=lambda step, result, *a: finished.append(result),
+                             run_live=lambda step: live_calls.append(step) or ({"status": "done", "text": "Screen shows ..."}, lambda t: t))
+        read = mock.Mock(side_effect=lambda url, **kw: {"status": "done", "text": f"PAGE {url}"})
+        step = {"id": 160, "runId": 135, "kind": "work", "relay": "r", "key": "k", "work": {"workId": "135-pages", "units": UNITS, "rules": {}}}
+        with mock.patch.object(agentd.pageread, "read_page", read), mock.patch.object(work, "WorkStore", lambda wid: _Real(wid, root=tmp)):
+            agentd.Agent.run_work(me, step)
+        self.assertEqual(live_calls, [], "a page unit was given to the model")
+        self.assertEqual([c.args[0] for c in read.call_args_list], ["https://hiringcafe.com/job/a", "https://hiringcafe.com/job/b"])
+        uploaded = [b for p, b in posted if p.endswith("/work")][0]
+        self.assertEqual([r["text"] for r in uploaded["results"]], ["PAGE https://hiringcafe.com/job/a", "PAGE https://hiringcafe.com/job/b"])
+
+    def test_agentd_compiles_without_warnings(self):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error")
+            compile(Path(agentd.__file__).read_text(encoding="utf-8"), "agentd.py", "exec")          # ("return in a finally block" was the sign of the misplaced branch)
+
+
+if __name__ == "__main__":
+    unittest.main()
