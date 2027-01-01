@@ -177,6 +177,48 @@ class DataRead(unittest.TestCase):
             self.assertFalse(any("make new tab" in x for x in mac.scripts))
 
 
+MARK = 'window.mosaic.providerData["mosaic-provider-jobcards"]='
+
+
+def indeed_source(results, wrapper=("metaData", "mosaicProviderJobCardsModel", "results")):
+    """A page source shaped like Indeed's: other providers are assigned before the job cards, a list without the key comes first."""
+    doc = {"banners": [{"id": 1}, {"id": 2}], wrapper[0]: {}}
+    cur = doc[wrapper[0]]
+    for name in wrapper[1:-1]:
+        cur = cur.setdefault(name, {})
+    cur[wrapper[-1]] = results
+    return ('<script>window.mosaic.providerData["mosaic-provider-reportcontent"]={"jobCountry":""};\n' + MARK + json.dumps(doc) + ";</script>" + "x" * 300)
+
+
+class MarkerRead(unittest.TestCase):
+    REQ = {"marker": MARK, "key": "jobkey", "fields": ["jobkey", "title", "company", "formattedLocation", "createDate", "extractedSalary.min"]}
+    JOBS = [{"jobkey": "4bc80fa4b1704634", "title": "Forward Deployed Engineer", "company": "AWS", "formattedLocation": "East Palo Alto, CA", "createDate": 1798789960857, "extractedSalary": {"min": 143700, "max": 223600},
+             "link": "/rc/clk?jk=4bc80fa4b1704634&bb=long"}, {"jobkey": "6cdb3595d388c6da", "title": "Software Engineer Level 5", "company": "Base-2"}]
+
+    def test_the_jobs_are_found_by_their_key_wherever_the_list_sits_and_the_id_is_exact(self):
+        for wrapper in (("metaData", "mosaicProviderJobCardsModel", "results"), ("data", "jobs")):
+            out = read(Mac(), data=self.REQ, clip_read=lambda w=wrapper: indeed_source(self.JOBS, w))
+            self.assertEqual(out["status"], "done")
+            rows = json.loads(out["text"][len(pageread.DATA_MARK):])["rows"]
+            self.assertEqual([r[0] for r in rows], ["4bc80fa4b1704634", "6cdb3595d388c6da"])            # the full ids, as the page holds them
+            self.assertEqual(rows[0][5], 143700); self.assertIsNone(rows[1][5])
+            self.assertNotIn("/rc/clk", out["text"])                                                    # only the named fields leave the Mac
+
+    def test_a_page_without_the_marker_or_with_bad_json_or_no_job_list_fails_with_the_reason(self):
+        for page, why in (("<html>" + "x" * 300 + "</html>", "no data marker"), (MARK + "{not json" + "x" * 300, "not JSON"),
+                          (MARK + json.dumps({"a": [{"id": 1}], "b": []}) + "x" * 300, "no list of objects with jobkey")):
+            out = read(Mac(), data=self.REQ, clip_read=lambda page=page: page)
+            self.assertEqual(out["status"], "failed"); self.assertIn(why, out["text"])
+
+    def test_a_marker_that_is_not_safe_or_a_request_with_no_list_and_no_key_is_refused(self):
+        base = {"fields": ["jobkey"], "key": "jobkey"}
+        for bad in ({**base, "marker": ""}, {**base, "marker": "x" * 121}, {**base, "marker": "a\nb"}, {**base, "marker": 5}, {**base, "key": "a b"}, {"fields": ["jobkey"]}, {"fields": ["jobkey"], "marker": MARK}):
+            mac = Mac()
+            self.assertEqual(read(mac, data=bad)["text"], "not a usable data request")
+            self.assertFalse(any("make new tab" in x for x in mac.scripts))
+        self.assertIsNotNone(pageread.data_request({"fields": ["a"], "list": "x.y", "marker": MARK}))        # a path and a marker may go together
+
+
 class PageUnits(unittest.TestCase):
     def test_a_page_unit_needs_an_http_link_and_keeps_its_kind(self):
         got = work.clean_units([{"id": "p1", "kind": "page", "url": "https://a.com/j/1", "maxSeconds": 90}, {"id": "p2", "kind": "page", "url": "javascript:x"},

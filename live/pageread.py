@@ -3,7 +3,7 @@
 The backend decides what the text means; this only fetches. No JavaScript runs in the browser (Chrome's "Allow JavaScript from Apple Events" switch is not used):
  - a job page: select-all + copy of the page, read from the clipboard;
  - a page read for its links (a search result page): the page's HTML source (a view-source tab), copied the same way; the backend takes the links out of it;
- - a page read as data (a job board's results, `data={list, fields}`): the same source copy, the JSON of the page's `__NEXT_DATA__` script is taken out here and only the named fields leave the Mac.
+ - a page read as data (a job board's results, `data={list and/or key, fields, marker?}`): the same source copy; the page's own JSON (the `__NEXT_DATA__` script, or the text after a `marker` such as window.x["y"]=) is taken out here and only the named fields leave the Mac.
 Copying needs Accessibility for the process that runs osascript and Chrome as the front window. A challenge page ("Just a moment...") is reported as blocked, never as a page. Nothing here raises.
 """
 import json
@@ -21,6 +21,8 @@ DATA_CHARS = 60000                                      # the most a data read m
 DATA_FIELDS_MAX = 20
 DATA_NAME = re.compile(r"^[A-Za-z0-9_.]+$")             # the list path and the field names: letters, digits, "_" and "." only
 DATA_SCRIPT = re.compile(r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
+DATA_MARKER_MAX = 120                                   # a `marker` is the text just before a page's own JSON (window.x["y"]=): printable, one line, only used to search the source, never put in a script
+MISSING = ("no __NEXT_DATA__", "no data marker")         # the reasons that may only mean the copy is still on its way to the clipboard
 LOAD_SECONDS = 25                                       # how long a page may take to stop loading
 SETTLE_SECONDS = 3                                      # a page that draws itself (a single-page app) gets this long after it says it has loaded
 CHALLENGE_SECONDS = 20                                  # a bot check that clears by itself gets this long
@@ -47,12 +49,16 @@ def _tab(browser, body):
 
 
 def data_request(data):
-    """-> (list path, [field paths]) when `data` is { list, fields } with safe names, else None."""
+    """-> (list path or None, [field paths], marker or None, key or None) when `data` is { list and/or key, fields, marker? } with safe names, else None.
+    list: where the job list is in the JSON; key: instead of a path, the first list of objects that hold this key; marker: the text just before the JSON (default: the __NEXT_DATA__ script)."""
     if not isinstance(data, dict): return None
-    path, fields = data.get("list"), data.get("fields")
-    if not (isinstance(path, str) and DATA_NAME.match(path) and isinstance(fields, list) and 0 < len(fields) <= DATA_FIELDS_MAX): return None
-    if not all(isinstance(f, str) and DATA_NAME.match(f) for f in fields): return None
-    return path, list(fields)
+    path, fields, marker, key = data.get("list"), data.get("fields"), data.get("marker"), data.get("key")
+    if not (isinstance(fields, list) and 0 < len(fields) <= DATA_FIELDS_MAX and all(isinstance(f, str) and DATA_NAME.match(f) for f in fields)): return None
+    if path is not None and not (isinstance(path, str) and DATA_NAME.match(path)): return None
+    if key is not None and not (isinstance(key, str) and DATA_NAME.match(key)): return None
+    if marker is not None and not (isinstance(marker, str) and 0 < len(marker) <= DATA_MARKER_MAX and marker.isprintable()): return None
+    if path is None and key is None: return None
+    return path, list(fields), marker, key
 
 
 def _walk(obj, path):
@@ -62,18 +68,43 @@ def _walk(obj, path):
     return obj
 
 
-def rows_from_source(source, path, fields):
-    """(rows, error). The page source -> its __NEXT_DATA__ JSON -> the list at `path` -> for each item the named fields, in order (a missing one is null)."""
-    found = DATA_SCRIPT.search(source or "")
-    if not found:
-        return None, "no __NEXT_DATA__ script in the page source"
-    try:
-        doc = json.loads(found.group(1))
-    except ValueError:
-        return None, "the __NEXT_DATA__ script is not JSON"
-    items = _walk(doc, path)
+def _list_with(obj, key, depth=0):
+    """The first list (depth first) that holds objects with `key`, as those objects; None when there is none."""
+    if depth > 12: return None
+    if isinstance(obj, list):
+        held = [x for x in obj if isinstance(x, dict) and key in x]
+        if held: return held
+        children = obj
+    elif isinstance(obj, dict): children = list(obj.values())
+    else: return None
+    for child in children:
+        found = _list_with(child, key, depth + 1)
+        if found is not None: return found
+    return None
+
+
+def rows_from_source(source, path, fields, marker=None, key=None):
+    """(rows, error). The page source -> its JSON (the text after `marker`, else the __NEXT_DATA__ script) -> the list at `path`, or the list of objects holding `key` -> for each item the named fields, in order (a missing one is null)."""
+    source = source or ""
+    if marker:
+        at = source.find(marker)
+        if at < 0:
+            return None, "no data marker in the page source"
+        try:
+            doc, _ = json.JSONDecoder().raw_decode(source[at + len(marker):].lstrip())
+        except ValueError:
+            return None, "the data after the marker is not JSON"
+    else:
+        found = DATA_SCRIPT.search(source)
+        if not found:
+            return None, "no __NEXT_DATA__ script in the page source"
+        try:
+            doc = json.loads(found.group(1))
+        except ValueError:
+            return None, "the __NEXT_DATA__ script is not JSON"
+    items = _walk(doc, path) if path else _list_with(doc, key)
     if not isinstance(items, list):
-        return None, f"no list at {path}"
+        return None, f"no list at {path}" if path else f"no list of objects with {key}"
     return [[_walk(item, f) for f in fields] for item in items], None
 
 
@@ -138,7 +169,7 @@ def _data_result(text, request, sleep, clip_read):
     if not text:
         return {"status": "failed", "text": f"the page data could not be read: {COPY_HINT}"}
     rows, error = rows_from_source(text, *request)
-    if rows is None and "no __NEXT_DATA__" in error:                             # a big page may still be on its way to the clipboard: read it once more
+    if rows is None and any(m in error for m in MISSING):                        # a big page may still be on its way to the clipboard: read it once more
         sleep(2)
         rows, error = rows_from_source((clip_read or _pbpaste)(), *request)
     if rows is None:
