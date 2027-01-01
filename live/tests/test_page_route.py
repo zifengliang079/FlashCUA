@@ -32,6 +32,20 @@ class PageRoute(unittest.TestCase):
         uploaded = [b for p, b in posted if p.endswith("/work")][0]
         self.assertEqual([r["text"] for r in uploaded["results"]], ["PAGE https://hiringcafe.com/job/a", "PAGE https://hiringcafe.com/job/b"])
 
+    def test_a_data_unit_reaches_pageread_with_its_data(self):
+        req = {"list": "props.pageProps.ssrHits", "fields": ["objectID"]}
+        tmp, live_calls, posted = tempfile.mkdtemp(), [], []
+        me = SimpleNamespace(stopped=False, api=SimpleNamespace(name="mini"), show=lambda step: step, stop_fields=lambda: {},
+                             post=lambda path, body, retries=1: posted.append((path, body)) or {"ok": True}, finish=lambda step, result, *a: None,
+                             run_live=lambda step: live_calls.append(step) or ({"status": "done", "text": "x"}, lambda t: t))
+        read = mock.Mock(return_value={"status": "done", "text": "---DATA---{\"rows\":[[\"a1\"]]}"})
+        step = {"id": 161, "runId": 140, "kind": "work", "relay": "r", "key": "k", "work": {"workId": "140-jobs", "units": [{"id": "board-7", "kind": "page", "url": "https://hiringcafe.com/?searchState=x", "data": req, "maxSeconds": 90}], "rules": {}}}
+        with mock.patch.object(agentd.pageread, "read_page", read), mock.patch.object(work, "WorkStore", lambda wid: _Real(wid, root=tmp)):
+            agentd.Agent.run_work(me, step)
+        self.assertEqual(live_calls, [])
+        self.assertEqual(read.call_args.kwargs["data"], req)
+        self.assertEqual([r["text"] for r in [b for p, b in posted if p.endswith("/work")][0]["results"]], ['---DATA---{"rows":[["a1"]]}'])
+
     def test_agentd_compiles_without_warnings(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error")

@@ -76,7 +76,7 @@ def prune(root=None, max_age=KEEP_SECONDS, clock=time.time):
 
 
 def clean_units(raw):
-    """The units of a step that are usable: [{id, instruction, maxSeconds}] for a model unit, [{id, kind: "page", url, maxSeconds}] for a page to read with no model.
+    """The units of a step that are usable: [{id, instruction, maxSeconds}] for a model unit, [{id, kind: "page", url, maxSeconds}] for a page to read with no model (optionally links, gap, or data: {list, fields}).
     One without an id, or with neither an instruction nor a link, is dropped; a long instruction is cut; at most MAX_UNITS."""
     units = []
     for unit in raw if isinstance(raw, list) else []:
@@ -90,6 +90,8 @@ def clean_units(raw):
                 row = {"id": str(unit["id"]), "kind": "page", "url": url[:2000], "instruction": "", "maxSeconds": secs}
                 if unit.get("links") is True:
                     row["links"] = True
+                if "data" in unit:                                               # a read of the page's own data (a job board's results): pageread checks the names and fails with a reason when they are not safe
+                    row["data"] = unit["data"] if isinstance(unit["data"], dict) else {}
                 gap = unit.get("gap")
                 if isinstance(gap, list) and len(gap) == 2 and all(isinstance(x, (int, float)) and 0 <= x <= 10 for x in gap):
                     row["gap"] = [gap[0], gap[1]]
