@@ -46,6 +46,22 @@ class Check(unittest.TestCase):
         self.assertIsNotNone(rc.check("«click!1,2» «clik!3,4»"))
 
 
+class Repair(unittest.TestCase):
+    def test_inner_quote_is_escaped(self):
+        bad = '«done!"Listed 10 jobs: 1) "Senior" Engineer, NYT; 2) B"»'
+        self.assertIsNotNone(rc.check(bad))
+        fixed = rc.repair(bad)
+        self.assertEqual(fixed, '«done!"Listed 10 jobs: 1) \\"Senior\\" Engineer, NYT; 2) B"»'); self.assertIsNone(rc.check(fixed))
+        self.assertIsNotNone(rc.repair('«fail!"the "x" button is gone"»'))
+
+    def test_nothing_else_is_repaired(self):
+        self.assertIsNone(rc.repair('«done!"fine"»'))                                  # (already valid)
+        self.assertIsNone(rc.repair('«click!1,2» «done!"a "b" c"»'))                   # (two commands are never joined)
+        self.assertIsNone(rc.repair("I cannot do this."))
+        self.assertIsNone(rc.repair('«done!"no closing quote»'))
+        self.assertIsNone(rc.repair(None))
+
+
 class Retry(unittest.TestCase):
     OK, BAD = "«click!200,300»", "I will click the button now."
 

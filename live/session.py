@@ -690,7 +690,8 @@ class Session:
                 if self.stopped or ends: break
             await gen.aclose()
             if not again:
-                why = None if self.stopped else replycheck.check(act[3])                           # (the program found in the answer: a few characters, once per answer)
+                why = None if self.stopped else replycheck.check(act[3])
+                if why is not None and not self.stopped and (fixed := replycheck.repair(act[3])) is not None: act[3], why = fixed, None        # (a done! whose only fault is a quote inside its text is kept, with the quote escaped)                           # (the program found in the answer: a few characters, once per answer)
                 if why is None: break
                 rejected.append(dict(attempt=attempt, text=((("«" if forced else c.lead) + text if c.effort == "off" or forced else text.partition(c.mark)[2]) or text)[:600], why=why, **({"test": True} if test_reply else {})))
                 act[3] = ""; act[2] = True; self._send(); step = replycheck.action(attempt, why); attempt += 1       # (nothing of it was carried out: only a command that is complete goes to the Mac)

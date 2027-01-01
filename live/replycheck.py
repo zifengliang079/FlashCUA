@@ -1,5 +1,7 @@
 """Is a reply one FlashCUA command? A reply is valid when it holds exactly one valid command (ril's reader and checker); prose around it does not count. And what to do when it is not:
 ask again in the same turn, twice at most (1: the newest screenshot and a short reminder of the form; 2: no thinking, the reply starts with «), then stop the step for a person."""
+import re
+
 import ril
 
 FORMAT = ("Every answer is exactly ONE command between « and », and nothing else: no plan, no explanation, no list. Commands: «click!X,Y», «type!\"text\"», «key!ctrl,l» (key names separated by commas), «key!return», «scroll!-3», «noop!», "
@@ -17,6 +19,19 @@ def check(reply):
     if len(steps) == 1 and steps[0][0] == "event" and steps[0][1] in TEXTS and len(steps[0][2]) > 1:   # (a quote inside the text ended it: the rest, and the word between, would be lost)
         return f'{steps[0][1]}! takes one text: write a quote inside it as \\" (a backslash before it)'
     return "more than one command" if len(steps) > 1 else ril.problem(steps[0])         # (type!"a">type!"b" is two text steps)
+
+
+def repair(reply):
+    """-> the reply with its quotes escaped when its ONLY fault is an unescaped quote inside the text of a done!/fail!/answer! (run 132: a complete done! with 10 jobs was thrown away over one quote); else None.
+    Only a reply with a single command is repaired, so two commands are never joined into one text; the repaired reply must pass check()."""
+    reply = reply or ""
+    if reply.count("«") != 1: return None
+    m = re.search(r'«(done|fail|answer)!"(.*)"\s*»', reply, re.S)
+    if not m: return None
+    text = re.sub(r'(?<!\\)"', '\\\\"', m.group(2))
+    if text == m.group(2): return None
+    fixed = reply[:m.start()] + f'«{m.group(1)}!"{text}"»' + reply[m.end():]
+    return fixed if check(fixed) is None else None
 
 
 def action(attempt, why):
