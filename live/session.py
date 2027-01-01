@@ -6,6 +6,7 @@ A sentence goes in whole: with the next frame after an action, or, if it comes w
 import asyncio
 import dataclasses
 import json
+import random
 import re
 import threading
 import time
@@ -20,6 +21,13 @@ import logship
 import wire
 
 now = lambda: time.perf_counter() * 1e3
+
+
+def pace_of(value):
+    """AH-601: the option `pace` = [min, max] seconds between two actions (a job board that must not be worked at machine speed) -> (min, max) or None. Anything else is no pace."""
+    if isinstance(value, (list, tuple)) and len(value) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 10 for x in value) and value[0] <= value[1]:
+        return float(value[0]), float(value[1])
+    return None
 TIME = "Each screenshot says how long after your last action it was taken. Things on a computer take time to show: menus and windows open, apps start, pages load, typed text appears, animations run, and how long that takes varies. If a screenshot does not show the effect of your last action yet, it most likely came too soon, not that the action failed: wait with «noop!», which brings the next screenshot, and do not repeat the action. Only when the screen has had time to change and still shows no effect, try again or try something else."
 TIME_PATIENT = "Each screenshot says how long after your last action it was taken. The screen often takes a second or more to show the effect of an action: menus and windows open, apps start, pages load, typed text appears, animations run. A screenshot taken less than 1 s after your action proves nothing: if it does not show the effect yet, answer «noop!» to get the next screenshot, and do not repeat the action. Keep answering «noop!» until a screenshot taken at least 1 s after your action (about 10 screenshots); only if that one still shows no effect, try again or try something else."
 UNTIMED = "Act at once on what is visible now. When the next step needs the screen to change first, use «noop!»; the next screenshot follows immediately."
@@ -425,6 +433,7 @@ class Session:
     def _settings(self):
         o, G, I, D = self.o, self.frames.glimmer, self.frames.inkling, self.frames.deepseek
         self._history_settings(1 if D else 0)
+        self.pace = pace_of(o.get("pace"))
         self.words = bool(o.get("words", False)); self.settle = float(o.get("settle_ms", 0))          # settle_ms: for diagnosis only; the user does not want any waiting for the screen
         s = o.get("system") or (Path(__file__).parent / "prompt.txt").read_text().strip(); self.timing = bool(o.get("timing", True)); self.sample = {**({"temperature": 0.6, "top_p": 0.95} if I else {"temperature": 1.0, "top_p": 1.0} if D else {"temperature": 1.0, "top_p": 0.95, "top_k": 64 if G else 20}), **o.get("sampling", {})}     # (the model card's, for thinking; Inkling's card gives none)
         t = self.ctx.enc("<tool_call>"); self.never = {t[0]: -100.0} if len(t) == 1 and o.get("ban", True) else None      # the other way of acting that Qwen4 was trained on; nobody reads it here, the action would be lost
@@ -731,7 +740,7 @@ class Session:
             self.need, self.need_at = self.n, t_end
         if not halted and (not idle or say or self.keep_waits): c.turns.append(Turn(f, say, toks, stamp, await small if small else None))   # a wait stays too (what it saw while waiting is remembered); the screenshot in it from now on small
         if re.search(r"(^|[>«])(done|fail|answer)!", "«" + body): self.resting = True
-        self.hold = t_end + (0 if idle else self.settle)                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
+        self.hold = t_end + (0 if idle else self.settle + (random.uniform(*self.pace) * 1e3 if getattr(self, "pace", None) else 0))                               # (a pause!, should one come, holds nothing up: the next picture is there in a moment anyway)
         rec = dict(start=t_turn, cached=cached, cut=c.cut, est=c.length(), n=self.n, frame=f.n if f else None, t_cap=f.t if f else None, got=f.at if f else None, v=getattr(f, "v", None), p=t_p, first=t_first, end=t_end, text=act[3], thought=thought, tokens=made, prompt=len(ids), say=say, stamp=stamp, heard=heard, redo=redo, attempts=attempt - halted, rejected=rejected, rtt=self.link.rtt())
         if self.o.get("dump", True): self.dumping.append(self.loop.run_in_executor(None, lambda r=rec, ids=ids, f=f: r.update(self._dump(ids, f))))     # (beside the loop; the session waits for it at its end)
         self.log.append(rec); self.link.send(wire.LOG, wire.ctrl(turn={k: v for k, v in rec.items() if k not in ("jpg", "asked")}))

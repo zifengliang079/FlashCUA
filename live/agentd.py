@@ -1600,7 +1600,7 @@ class Agent:
         def run_unit(unit):
             if unit.get("kind") == "page":                     # a link to read: no model, the page text goes to the backend
                 return pageread.read_page(unit["url"], browser=BROWSERS[0], links=bool(unit.get("links")), gap=unit.get("gap"), data=unit.get("data"))
-            result, scrub = self.run_live({**base, "kind": "task", "instruction": unit["instruction"], "maxSeconds": unit["maxSeconds"]})
+            result, scrub = self.run_live({**base, "kind": "task", "instruction": unit["instruction"], "maxSeconds": unit["maxSeconds"], **({"pace": unit["pace"]} if unit.get("pace") else {})})
             return {"status": result["status"], "text": scrub(str(result.get("text") or "")), "reason": result.get("reason")}
 
         reason = work.run_units(units, rules, store, run_unit, lambda: self.stopped, lambda text: self.post(f"/agent/steps/{step['id']}/events", {"text": text}))
@@ -1693,7 +1693,7 @@ class Agent:
         scrub = lambda t: re.sub("|".join(map(re.escape, secrets)), "***", t) if secrets else t
         args = ["run", "--relay", step["relay"], "--size", self.size, "--say", build_instruction(step, os.environ.get("LIVE_HUMAN_GUIDE") != "0", os.environ.get("LIVE_DEVICE_NOTE") != "0", step.get("front") or self.browser), "--seconds", str(step["maxSeconds"]), "--until-done"]
         sid, shots = new_session_id(), Path(tempfile.mkdtemp(prefix="agentshots"))
-        args += ["--options", json.dumps({"session_id": sid, **test_options()}), "--shots", str(shots)]      # the model server names the session by it; Live saves a picture on an error or a hand-over there
+        args += ["--options", json.dumps({"session_id": sid, **({"pace": step["pace"]} if step.get("pace") else {}), **test_options()}), "--shots", str(shots)]      # the model server names the session by it; Live saves a picture on an error or a hand-over there
         reporter = self.reporter = TurnReporter(self.api, self.outbox, step["id"], sid, self.api.name, self.request_stop)
         reporter.start()
         lines, last_post, proc = [], 0.0, None

@@ -1,4 +1,4 @@
-"""python3 live/tests/test_pageread.py   (a page read by its link with no model: AppleScript and the clipboard are faked)"""
+"""python3 live/tests/test_pageread.py   (a page read by its link with no model and no JavaScript: AppleScript and the clipboard are faked)"""
 import json
 import sys
 import tempfile
@@ -15,8 +15,8 @@ BODY = "Senior Front End Developer. " + "You will build and own the user interfa
 class Mac:
     """A fake osascript: answers by what the script asks for, and remembers every script."""
 
-    def __init__(self, title="HCLTech job", js=(True, BODY), loading=("false",), copy_ok=True, open_ok=True):
-        self.scripts, self.title, self.js, self.loading, self.copy_ok, self.open_ok = [], title, js, list(loading), copy_ok, open_ok
+    def __init__(self, title="HCLTech job", loading=("false",), copy_ok=True, open_ok=True):
+        self.scripts, self.title, self.loading, self.copy_ok, self.open_ok = [], title, list(loading), copy_ok, open_ok
 
     def __call__(self, script, timeout=30):
         self.scripts.append(script)
@@ -26,38 +26,54 @@ class Mac:
             return True, self.loading.pop(0) if len(self.loading) > 1 else self.loading[0]
         if "title of active tab" in script:
             return True, self.title
-        if "execute active tab" in script:
-            return self.js
         if "keystroke" in script:
             return self.copy_ok, ""
-        return True, ""                                     # close the tab
+        return True, ""                                     # clear the clipboard, close the tab
+
+    def ran_javascript(self):
+        return any("javascript" in s.lower() for s in self.scripts)
 
 
 def read(mac, url="https://hiringcafe.com/job/x", **kw):
     return pageread.read_page(url, osa=mac, sleep=lambda s: None, clip_read=kw.pop("clip_read", lambda: BODY), **kw)
 
 
+def next_data(hits):
+    return '<html><head><script id="__NEXT_DATA__" type="application/json">' + json.dumps({"props": {"pageProps": {"ssrHits": hits}}}) + "</script></head><body>" + "x" * 300 + "</body></html>"
+
+
 class PageRead(unittest.TestCase):
-    def test_script_text_is_returned_and_the_tab_is_closed(self):
+    def test_the_copied_text_is_returned_the_tab_is_closed_and_no_javascript_runs(self):
         mac = Mac()
         out = read(mac)
         self.assertEqual(out["status"], "done")
         self.assertTrue(out["text"].startswith("Senior Front End Developer"))
         self.assertIn("close active tab", mac.scripts[-1])
-
-    def test_the_switch_off_falls_back_to_copy_and_the_clipboard(self):
-        mac = Mac(js=(False, "Executing JavaScript through AppleScript is turned off. Allow JavaScript from Apple Events"))
-        out = read(mac)
-        self.assertEqual(out["status"], "done")
         self.assertTrue(any("keystroke" in s for s in mac.scripts))
+        self.assertFalse(mac.ran_javascript())
+
+    def test_the_clipboard_is_cleared_before_the_copy(self):
+        mac = Mac()
+        read(mac)
+        at = [i for i, s in enumerate(mac.scripts) if "set the clipboard" in s]
+        self.assertTrue(at and at[0] < [i for i, s in enumerate(mac.scripts) if "keystroke" in s][0])
+
+    def test_a_copy_that_cannot_be_made_says_why(self):
+        out = read(Mac(copy_ok=False))
+        self.assertEqual(out["status"], "failed")
+        self.assertIn("Accessibility", out["text"])
 
     def test_a_challenge_page_is_blocked_not_a_page(self):
-        out = read(Mac(title="Just a moment...", js=(True, "Just a moment... Enable JavaScript and cookies to continue")))
+        out = read(Mac(title="Just a moment..."), clip_read=lambda: "Just a moment... Enable JavaScript and cookies to continue")
         self.assertEqual(out["status"], "failed")
         self.assertEqual(out.get("reason"), "blocked")
 
+    def test_a_challenge_text_on_a_page_with_an_ordinary_title_is_blocked(self):
+        out = read(Mac(), clip_read=lambda: "Verify you are human to continue")
+        self.assertEqual(out.get("reason"), "blocked")
+
     def test_an_empty_shell_and_a_bad_link_fail_with_a_reason(self):
-        self.assertIn("only", read(Mac(js=(True, "Loading...")))["text"])
+        self.assertIn("only", read(Mac(), clip_read=lambda: "Loading...")["text"])
         self.assertEqual(pageread.read_page("javascript:alert(1)", osa=Mac())["status"], "failed")
         self.assertEqual(pageread.read_page("file:///etc/passwd", osa=Mac())["status"], "failed")
         self.assertIn("Google Chrome", pageread.read_page("https://a.com/j", browser="Safari", osa=Mac())["text"])
@@ -66,35 +82,36 @@ class PageRead(unittest.TestCase):
         self.assertEqual(read(Mac(open_ok=False))["status"], "failed")
 
     def test_the_text_is_capped_and_the_url_is_quoted_in_the_script(self):
-        mac = Mac(js=(True, "word " * 30000))
-        out = read(mac, url='https://a.com/j?q="x"')
+        mac = Mac()
+        out = read(mac, url='https://a.com/j?q="x"', clip_read=lambda: "word " * 30000)
         self.assertEqual(len(out["text"]), pageread.PAGE_CHARS)
         self.assertIn('\\"x\\"', mac.scripts[0])
 
 
 class LinksAndGap(unittest.TestCase):
-    RESULTS = "Search results for a query. " * 12 + "\n" + pageread.LINKS_MARK + "\nAcme jobs\thttps://jobs.ashbyhq.com/acme/123\nOther\thttps://boards.greenhouse.io/other/jobs/9"
-
-    def test_links_ride_after_the_text_when_the_script_works(self):
-        mac = Mac(js=(True, self.RESULTS))
-        out = read(mac, links=True)
-        self.assertEqual(out["status"], "done")
-        self.assertIn(pageread.LINKS_MARK + "\nAcme jobs\thttps://jobs.ashbyhq.com/acme/123", out["text"])
-        asked = [s for s in mac.scripts if "execute active tab" in s][0]
-        self.assertIn("a[href]", asked)
-        self.assertNotIn("\\", asked.replace('\\"', ""))            # no backslash travels inside the script except the quoting
-
-    def test_without_the_switch_the_source_is_copied_from_a_view_source_tab(self):
-        mac = Mac(js=(False, "Allow JavaScript from Apple Events"))
+    def test_links_come_from_the_source_in_a_view_source_tab_and_both_tabs_close(self):
+        mac = Mac()
         html = "<html><body>" + '<a href="https://jobs.lever.co/acme/1">x</a>' * 20 + "</body></html>"
         out = read(mac, links=True, clip_read=lambda: html)
         self.assertEqual(out["status"], "done")
         self.assertTrue(out["text"].startswith(pageread.SOURCE_MARK))
         self.assertTrue(any("view-source:https://hiringcafe.com/job/x" in s for s in mac.scripts))
-        self.assertEqual(sum("close active tab" in s for s in mac.scripts), 2)         # both tabs are closed
+        self.assertEqual(sum("close active tab" in s for s in mac.scripts), 2)
+        self.assertFalse(mac.ran_javascript())
+
+    def test_a_view_source_tab_that_did_not_open_is_not_closed_as_if_it_had(self):
+        class Half(Mac):
+            def __call__(self, script, timeout=30):
+                if "view-source" in script:
+                    self.scripts.append(script)
+                    return False, "no"
+                return super().__call__(script, timeout)
+        mac = Half()
+        read(mac, links=True, clip_read=lambda: "<html>" + "a" * 300)
+        self.assertEqual(sum("close active tab" in s for s in mac.scripts), 1)
 
     def test_a_link_page_may_be_far_longer_than_a_job_page(self):
-        out = read(Mac(js=(True, "w " * 300000)), links=True)
+        out = read(Mac(), links=True, clip_read=lambda: "w " * 300000)
         self.assertEqual(len(out["text"]), pageread.LINK_CHARS)
 
     def test_the_gap_before_a_search_is_random_inside_the_range_and_capped(self):
@@ -111,37 +128,48 @@ class LinksAndGap(unittest.TestCase):
 
 class DataRead(unittest.TestCase):
     REQ = {"list": "props.pageProps.ssrHits", "fields": ["objectID", "job_information.title", "v5_processed_job_data.company_name"]}
+    HITS = [{"objectID": "a1", "job_information": {"title": "Backend Engineer"}, "v5_processed_job_data": {"company_name": "Acme"}, "viewedByUsers": ["u9"]},
+            {"objectID": "a2", "job_information": {"title": "Front End Developer"}}]
 
-    def test_rows_come_back_after_the_mark_and_the_tab_is_closed(self):
-        rows = [["a1", "Backend Engineer", "Acme"], ["a2", "Front End Developer", None]]
-        mac = Mac(js=(True, json.dumps({"rows": rows})))
-        out = read(mac, data=self.REQ)
+    def test_rows_come_back_from_the_source_and_nothing_else_leaves(self):
+        mac = Mac()
+        out = read(mac, data=self.REQ, clip_read=lambda: next_data(self.HITS))
         self.assertEqual(out["status"], "done")
         self.assertTrue(out["text"].startswith(pageread.DATA_MARK))
-        self.assertEqual(json.loads(out["text"][len(pageread.DATA_MARK):]), {"rows": rows})
-        self.assertIn("close active tab", mac.scripts[-1])
-        script = next(x for x in mac.scripts if "execute active tab" in x)
-        self.assertIn("__NEXT_DATA__", script); self.assertIn("job_information.title", script); self.assertNotIn("\\", script.replace('\\"', ""))     # (no backslash but the quote escapes of AppleScript)
+        self.assertEqual(json.loads(out["text"][len(pageread.DATA_MARK):]), {"rows": [["a1", "Backend Engineer", "Acme"], ["a2", "Front End Developer", None]]})
+        self.assertNotIn("u9", out["text"])
+        self.assertTrue(any("view-source:" in s for s in mac.scripts))
+        self.assertEqual(sum("close active tab" in s for s in mac.scripts), 2)
+        self.assertFalse(mac.ran_javascript())
 
-    def test_no_data_no_list_and_a_broken_answer_fail_with_the_reason(self):
-        for js, why in ((json.dumps({"error": "no __NEXT_DATA__ on the page"}), "no __NEXT_DATA__"), (json.dumps({"error": "no list at props.pageProps.ssrHits"}), "no list at"), ("not json", "not JSON"), (json.dumps({"rows": "x"}), "no rows")):
-            out = read(Mac(js=(True, js)), data=self.REQ)
+    def test_no_script_no_list_and_a_broken_script_fail_with_the_reason(self):
+        broken = '<script id="__NEXT_DATA__" type="application/json">{not json</script>'
+        for page, why in (("<html>" + "x" * 300 + "</html>", "no __NEXT_DATA__"), (broken, "not JSON"),
+                          ('<script id="__NEXT_DATA__">{"props": {}}</script>', "no list at props.pageProps.ssrHits")):
+            out = read(Mac(), data=self.REQ, clip_read=lambda page=page: page)
             self.assertEqual(out["status"], "failed"); self.assertIn(why, out["text"])
 
-    def test_the_switch_off_is_a_failure_that_says_so(self):
-        out = read(Mac(js=(False, "Executing JavaScript through AppleScript is turned off.")), data=self.REQ)
-        self.assertEqual(out["status"], "failed"); self.assertIn("Allow JavaScript from Apple Events", out["text"])
+    def test_a_big_page_still_reaching_the_clipboard_is_read_once_more(self):
+        answers = iter(["<html>" + "x" * 300 + "</html>", next_data(self.HITS)])
+        out = read(Mac(), data=self.REQ, clip_read=lambda: next(answers))
+        self.assertEqual(out["status"], "done")
+
+    def test_nothing_copied_says_so(self):
+        out = read(Mac(copy_ok=False), data=self.REQ)
+        self.assertEqual(out["status"], "failed"); self.assertIn("Accessibility", out["text"])
 
     def test_an_answer_over_the_limit_fails_and_is_never_cut(self):
-        big = json.dumps({"rows": [["x" * 100] for _ in range(700)]})
-        out = read(Mac(js=(True, big)), data=self.REQ)
+        hits = [{"objectID": "x" * 100} for _ in range(700)]
+        out = read(Mac(), data=self.REQ, clip_read=lambda: next_data(hits))
         self.assertEqual(out["status"], "failed"); self.assertIn("over the limit", out["text"])
 
     def test_a_challenge_page_is_blocked(self):
         out = read(Mac(title="Just a moment..."), data=self.REQ)
         self.assertEqual((out["status"], out.get("reason")), ("failed", "blocked"))
+        out = read(Mac(), data=self.REQ, clip_read=lambda: "Verify you are human")
+        self.assertEqual((out["status"], out.get("reason")), ("failed", "blocked"))
 
-    def test_names_that_are_not_safe_are_refused_before_a_script_is_built(self):
+    def test_names_that_are_not_safe_are_refused_before_a_tab_is_opened(self):
         for bad in ({"list": "a'b", "fields": ["x"]}, {"list": "a", "fields": ["x y"]}, {"list": "a", "fields": []}, {"list": "a", "fields": ["x"] * 21}, {"list": "a"}, {}, "x"):
             mac = Mac()
             out = read(mac, data=bad)

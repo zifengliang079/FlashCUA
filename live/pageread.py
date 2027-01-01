@@ -1,8 +1,10 @@
-"""AH-601: read one page by its link with no model: open it in the search browser, take the page's text, close the tab.
+"""AH-601: read one page by its link with no model: open it in the search browser, take what a person could copy, close the tab.
 
-The backend decides what the text means; this only fetches. The text comes from the page itself (`document.body.innerText`, which needs Chrome's
-"Allow JavaScript from Apple Events" switch) or, when that switch is off, from select-all + copy and the clipboard (which needs Accessibility for the process
-that runs osascript). A challenge page ("Just a moment...") is reported as blocked, never as a page. Nothing here raises.
+The backend decides what the text means; this only fetches. No JavaScript runs in the browser (Chrome's "Allow JavaScript from Apple Events" switch is not used):
+ - a job page: select-all + copy of the page, read from the clipboard;
+ - a page read for its links (a search result page): the page's HTML source (a view-source tab), copied the same way; the backend takes the links out of it;
+ - a page read as data (a job board's results, `data={list, fields}`): the same source copy, the JSON of the page's `__NEXT_DATA__` script is taken out here and only the named fields leave the Mac.
+Copying needs Accessibility for the process that runs osascript and Chrome as the front window. A challenge page ("Just a moment...") is reported as blocked, never as a page. Nothing here raises.
 """
 import json
 import random
@@ -11,20 +13,20 @@ import subprocess
 import time
 
 PAGE_CHARS = 60000                                      # the most text kept of one page
-LINK_CHARS = 400000                                     # a page read for its links (a search result page) may carry its source: the links are in it
-MAX_LINKS = 400
-LINKS_MARK = "---LINKS---"                              # after the text: one "anchor text<TAB>address" per line
-SOURCE_MARK = "<!--source-->"                           # the text is the page's HTML source (the script switch was off): the backend takes the links out of it
+LINK_CHARS = 400000                                     # a page read for its links (a search result page) carries its source: the links are in it
+SOURCE_MARK = "<!--source-->"                           # the text is the page's HTML source: the backend takes the links out of it
 GAP_MAX_SECONDS = 10
-DATA_MARK = "---DATA---"                                # after it: the JSON {"rows": [[...]]} of a `data` read, or {"error": "..."}
+DATA_MARK = "---DATA---"                                # after it: the JSON {"rows": [[...]]} of a `data` read
 DATA_CHARS = 60000                                      # the most a data read may return: cut JSON cannot be read, so a bigger answer fails instead
 DATA_FIELDS_MAX = 20
-DATA_NAME = re.compile(r"^[A-Za-z0-9_.]+$")             # the list path and the field names go inside a script: letters, digits, "_" and "." only
+DATA_NAME = re.compile(r"^[A-Za-z0-9_.]+$")             # the list path and the field names: letters, digits, "_" and "." only
+DATA_SCRIPT = re.compile(r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 LOAD_SECONDS = 25                                       # how long a page may take to stop loading
 SETTLE_SECONDS = 3                                      # a page that draws itself (a single-page app) gets this long after it says it has loaded
 CHALLENGE_SECONDS = 20                                  # a bot check that clears by itself gets this long
 CHALLENGE = re.compile(r"just a moment|enable javascript and cookies|verify you are human|attention required|access denied|are you a robot|captcha", re.I)
 MIN_CHARS = 200                                         # less than this is an empty shell, not a page
+COPY_HINT = "nothing was copied: Chrome must be the front window and Accessibility must be allowed for the process that runs osascript"
 
 
 def run_osa(script, timeout=30):
@@ -44,13 +46,6 @@ def _tab(browser, body):
     return f'tell application "{_q(browser)}"\n{body}\nend tell'
 
 
-# One script that returns the text, and the links when asked: no regex or backslash in it (it travels inside an AppleScript string).
-_TEXT_JS = "document.body ? document.body.innerText : ''"
-_LINKS_JS = ("(function(){var t=String.fromCharCode(9),n=String.fromCharCode(10);"
-             "var a=Array.prototype.slice.call(document.querySelectorAll('a[href]'),0,%d).map(function(x){return (x.innerText||'').split(n).join(' ').trim().slice(0,200)+t+x.href});"
-             "return (document.body?document.body.innerText:'')+n+'%s'+n+a.join(n)})()") % (MAX_LINKS, LINKS_MARK)
-
-
 def data_request(data):
     """-> (list path, [field paths]) when `data` is { list, fields } with safe names, else None."""
     if not isinstance(data, dict): return None
@@ -60,16 +55,26 @@ def data_request(data):
     return path, list(fields)
 
 
-def _data_js(path, fields):
-    """One script: the page's __NEXT_DATA__, the list at `path`, and for each item the named fields ([[...], ...] in the order of `fields`). The names were checked by data_request, so they are safe inside the quotes; no regex or backslash here."""
-    get = "function(o,p){return p.split('.').reduce(function(a,k){return a==null?null:a[k]},o)}"
-    return ("(function(){try{var el=document.getElementById('__NEXT_DATA__');"
-            "if(!el)return JSON.stringify({error:'no __NEXT_DATA__ on the page'});"
-            "var get=" + get + ";var list=get(JSON.parse(el.textContent),'" + path + "');"
-            "if(!Array.isArray(list))return JSON.stringify({error:'no list at " + path + "'});"
-            "var fields=" + repr(fields).replace("'", '"') + ";"
-            "return JSON.stringify({rows:list.map(function(it){return fields.map(function(f){var v=get(it,f);return v===undefined?null:v})})})"
-            "}catch(e){return JSON.stringify({error:String(e)})}})()")
+def _walk(obj, path):
+    for key in path.split("."):
+        if isinstance(obj, dict): obj = obj.get(key)
+        else: return None
+    return obj
+
+
+def rows_from_source(source, path, fields):
+    """(rows, error). The page source -> its __NEXT_DATA__ JSON -> the list at `path` -> for each item the named fields, in order (a missing one is null)."""
+    found = DATA_SCRIPT.search(source or "")
+    if not found:
+        return None, "no __NEXT_DATA__ script in the page source"
+    try:
+        doc = json.loads(found.group(1))
+    except ValueError:
+        return None, "the __NEXT_DATA__ script is not JSON"
+    items = _walk(doc, path)
+    if not isinstance(items, list):
+        return None, f"no list at {path}"
+    return [[_walk(item, f) for f in fields] for item in items], None
 
 
 def _gap(gap, sleep, rand):
@@ -86,8 +91,8 @@ def _gap(gap, sleep, rand):
 
 def read_page(url, browser="Google Chrome", osa=run_osa, sleep=time.sleep, clock=time.time, clip_read=None, links=False, gap=None, rand=random.uniform, data=None):
     """-> {status: done | failed | needs_human, text, reason?}. `osa(script) -> (ok, output)`, the clock and the random gap are passed in so a test needs no Mac.
-    links=True also returns the page's links (a search result page): after LINKS_MARK from the script, or the whole HTML source after SOURCE_MARK when the script switch is off.
-    data={list, fields} returns DATA_MARK + the JSON rows of that list in the page's own data (a job board's results): the script switch must be on, any other answer is a failure with its reason."""
+    links=True returns the page's HTML source after SOURCE_MARK (the links are in it).
+    data={list, fields} returns DATA_MARK + the JSON rows of that list in the page's own data (a job board's results), taken from the page source."""
     if not re.match(r"^https?://\S+$", str(url or "")):
         return {"status": "failed", "text": "not a usable link"}
     if browser != "Google Chrome":
@@ -104,51 +109,46 @@ def read_page(url, browser="Google Chrome", osa=run_osa, sleep=time.sleep, clock
     try:
         _wait_loaded(browser, osa, sleep, clock)
         title = _clear_check(browser, osa, sleep)
-        if request:
-            return _read_data(browser, osa, title, request)
-        text, how = "", "script"
-        ok, out = osa(_tab(browser, f'return execute active tab of front window javascript "{_q(_LINKS_JS if links else _TEXT_JS)}"'), timeout=40)
-        if ok:
-            text = out
-        elif links:                                                              # the switch is off: the page's source holds the links, and it is read by copying
-            how = "source"
-            osa(_tab(browser, f'tell front window to make new tab with properties {{URL:"view-source:{_q(url)}"}}'))
-            opened += 1
+        if CHALLENGE.search(title or ""):
+            return {"status": "failed", "text": f"blocked: the page showed a check ({title[:80]})", "reason": "blocked"}
+        if links or request:                                                     # the source of the page holds the links and the data: a view-source tab, copied
+            ok, _ = osa(_tab(browser, f'tell front window to make new tab with properties {{URL:"view-source:{_q(url)}"}}'))
+            opened += 1 if ok else 0
             _wait_loaded(browser, osa, sleep, clock)
-            text = _copy_all(osa, sleep, clip_read)
+            how, text = "source", _copy_all(osa, sleep, clip_read)
+            if request:
+                return _data_result(text, request, sleep, clip_read)
             text = (SOURCE_MARK + "\n" + text) if text else ""
         else:
-            how = "copy"
-            text = _copy_all(osa, sleep, clip_read)
+            how, text = "copy", _copy_all(osa, sleep, clip_read)
         cap = LINK_CHARS if links else PAGE_CHARS
         text = re.sub(r"[ \t]+\n", "\n", str(text or "")).strip()
         head = text[:300]
-        if CHALLENGE.search(title or "") or (CHALLENGE.search(head) and len(text) < 600):
-            return {"status": "failed", "text": f"blocked: the page showed a check ({(title or head)[:80]})", "reason": "blocked"}
+        if CHALLENGE.search(head) and len(text) < 600:
+            return {"status": "failed", "text": f"blocked: the page showed a check ({head[:80]})", "reason": "blocked"}
         if len(text) < MIN_CHARS:
-            return {"status": "failed", "text": f"the page gave only {len(text)} characters ({how})"}
+            return {"status": "failed", "text": f"the page gave only {len(text)} characters ({how}); {COPY_HINT}" if not text else f"the page gave only {len(text)} characters ({how})"}
         return {"status": "done", "text": text[:cap]}
     finally:
         for _ in range(opened):
             osa(_tab(browser, "close active tab of front window"))              # every tab opened here is closed whatever happened
 
 
-def _read_data(browser, osa, title, request):
-    if CHALLENGE.search(title or ""):
-        return {"status": "failed", "text": f"blocked: the page showed a check ({title[:80]})", "reason": "blocked"}
-    ok, out = osa(_tab(browser, f'return execute active tab of front window javascript "{_q(_data_js(*request))}"'), timeout=40)
-    if not ok:
-        return {"status": "failed", "text": "the page data could not be read: turn on Chrome's View > Developer > Allow JavaScript from Apple Events"}
-    try:
-        answer = json.loads(out)
-    except ValueError:
-        return {"status": "failed", "text": "the page data could not be read: the answer was not JSON"}
-    if not isinstance(answer, dict) or answer.get("error") or not isinstance(answer.get("rows"), list):
-        return {"status": "failed", "text": f"the page data could not be read: {str((answer.get('error') if isinstance(answer, dict) else None) or 'no rows')[:120]}"}
-    text = DATA_MARK + json.dumps({"rows": answer["rows"]}, ensure_ascii=False, separators=(",", ":"))
-    if len(text) > DATA_CHARS:
-        return {"status": "failed", "text": f"the page data is {len(text)} characters, over the limit of {DATA_CHARS}"}
-    return {"status": "done", "text": text}
+def _data_result(text, request, sleep, clip_read):
+    if not text:
+        return {"status": "failed", "text": f"the page data could not be read: {COPY_HINT}"}
+    rows, error = rows_from_source(text, *request)
+    if rows is None and "no __NEXT_DATA__" in error:                             # a big page may still be on its way to the clipboard: read it once more
+        sleep(2)
+        rows, error = rows_from_source((clip_read or _pbpaste)(), *request)
+    if rows is None:
+        if CHALLENGE.search(text[:300]) and len(text) < 600:
+            return {"status": "failed", "text": f"blocked: the page showed a check ({text[:80]})", "reason": "blocked"}
+        return {"status": "failed", "text": f"the page data could not be read: {error}"}
+    out = DATA_MARK + json.dumps({"rows": rows}, ensure_ascii=False, separators=(",", ":"))
+    if len(out) > DATA_CHARS:
+        return {"status": "failed", "text": f"the page data is {len(out)} characters, over the limit of {DATA_CHARS}"}
+    return {"status": "done", "text": out}
 
 
 def _wait_loaded(browser, osa, sleep, clock):
@@ -173,6 +173,7 @@ def _clear_check(browser, osa, sleep):
 
 
 def _copy_all(osa, sleep, clip_read):
+    osa('set the clipboard to ""')                                               # an earlier page's text must never be taken for this one
     ok, _ = osa('tell application "System Events"\nkeystroke "a" using command down\ndelay 0.4\nkeystroke "c" using command down\nend tell')
     if not ok:
         return ""

@@ -14,7 +14,7 @@ from pathlib import Path
 WORK_DIR = Path.home() / "live" / "work"               # working data only: never the source of truth, never under ~/live/candidate
 KEEP_SECONDS = 2 * 24 * 3600                          # a folder left by an upload that never went through is deleted after this long: nothing here is kept for good
 PROGRESS_EVERY = 5                                     # units between two progress events
-MAX_UNITS, MAX_INSTRUCTION = 100, 1500                 # what the backend may send in one step
+MAX_UNITS, MAX_INSTRUCTION = 100, 4000                 # what the backend may send in one step (stepDetail.WORK_INSTRUCTION_MAX: a job board's instruction is about 2,400 characters)
 STATUSES = ("done", "failed", "needs_human", "skipped")
 UNIT_TEXT = 4000
 LINK_TEXT = 400000                                      # a `page` unit that asks for its links (a search page) may return its source
@@ -99,7 +99,11 @@ def clean_units(raw):
             continue
         if not str(unit.get("instruction") or "").strip():
             continue
-        units.append({"id": str(unit["id"]), "instruction": str(unit["instruction"]).strip()[:MAX_INSTRUCTION], "maxSeconds": secs})
+        row = {"id": str(unit["id"]), "instruction": str(unit["instruction"]).strip()[:MAX_INSTRUCTION], "maxSeconds": secs}
+        pace = unit.get("pace")                                                  # seconds kept between two actions of the model on this unit: [min, max], 0 to 10
+        if isinstance(pace, list) and len(pace) == 2 and all(isinstance(x, (int, float)) and not isinstance(x, bool) and 0 <= x <= 10 for x in pace) and pace[0] <= pace[1]:
+            row["pace"] = [pace[0], pace[1]]
+        units.append(row)
     return units[:MAX_UNITS]
 
 

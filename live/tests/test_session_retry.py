@@ -15,7 +15,7 @@ MARK = "</think>"
 VALID = "«click!100,200»"
 
 
-def run_turn(model_replies, inject=()):
+def run_turn(model_replies, inject=(), pace=None):
     """One turn of a session whose model answers with `model_replies` in order (the last one repeats). -> (session stand-in, the log entry, prompts, requests made)"""
     c = types.SimpleNamespace(turns=[], cut=0, mark=MARK, effort="on", lead="", end=7, format="qwen4", calls=False, one=False, enc=lambda s: [9], length=lambda: 0)
     prompts, asked, logged = [], [], []
@@ -23,7 +23,7 @@ def run_turn(model_replies, inject=()):
     s = types.SimpleNamespace(ctx=c, o={"dump": False, **({"inject_replies": list(inject)} if inject else {})},         # (the test replies come in the options, as the Mac sends them)
                                acts=[], n=0, used=0, latest=None, small=None, said=[], sentences=[], stopped=False, errors={}, since=None, need=0, need_at=0,
                               keep_waits=False, one=False, resting=False, hold=0.0, settle=0.0, log=[], dumping=[], inject=[], loop=None, sid="liveabc",
-                              link=mock.MagicMock(), _send=lambda: None, stamp=lambda f: "", _track_held=lambda *a: None)
+                              link=mock.MagicMock(), pace=pace, _send=lambda: None, stamp=lambda f: "", _track_held=lambda *a: None)
     s.link.rtt.return_value = 160.0
     s._forced = lambda ids=None: True if ids is None else list(ids) + [99]              # (the prompt that ends with «: 99 marks it)
     s._canned = types.MethodType(session.Session._canned, s)
@@ -70,6 +70,27 @@ class RejectedReplies(unittest.TestCase):
         s0, rec, prompts, asked = run_turn(["words", "more words", VALID])
         self.assertEqual([a[-1] for a in asked], [3, 3, 99])                            # (only the third is asked for with the prompt that ends with «)
         self.assertEqual(rec["attempts"], 3); self.assertEqual(rec["text"], VALID)
+
+
+class PaceBetweenActions(unittest.TestCase):
+    def test_pace_option_is_a_range_of_seconds_or_nothing(self):
+        self.assertEqual(session.pace_of([0.5, 3]), (0.5, 3.0))
+        self.assertEqual(session.pace_of((0, 0)), (0.0, 0.0))
+        for bad in (None, [], [1], [3, 0.5], [0, 11], [-1, 2], ["a", 1], [True, 2], "1,2", {"a": 1}, [1, 2, 3]):
+            self.assertIsNone(session.pace_of(bad))
+
+    def test_the_next_turn_waits_a_random_time_inside_the_range_after_an_action(self):
+        s, rec, prompts, asked = run_turn([VALID], pace=(2.0, 2.0))
+        self.assertAlmostEqual(s.hold - rec["end"], 2000.0, places=3)
+        with mock.patch.object(session.random, "uniform", lambda a, b: b):
+            s, rec, prompts, asked = run_turn([VALID], pace=(0.5, 3.0))
+        self.assertAlmostEqual(s.hold - rec["end"], 3000.0, places=3)
+
+    def test_no_pace_no_wait_and_a_noop_is_never_paced(self):
+        s, rec, prompts, asked = run_turn([VALID])
+        self.assertAlmostEqual(s.hold - rec["end"], 0.0, places=3)
+        s, rec, prompts, asked = run_turn(["«noop!»"], pace=(2.0, 2.0))
+        self.assertAlmostEqual(s.hold - rec["end"], 0.0, places=3)
 
 
 class SentenceWithACommand(unittest.TestCase):

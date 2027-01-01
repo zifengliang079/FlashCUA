@@ -1184,6 +1184,22 @@ class RunReports(ReportCase):
         self.assertEqual(agentd.with_trip(result)["text"], f"ok\nModel round trip 140 ms, session {result['sessionId']}")
 
 
+class PaceReachesTheModelServer(ReportCase):
+    def test_the_pace_of_a_step_goes_into_the_options_and_none_without_one(self):
+        out = Path(self.dir.name) / "args.txt"
+        fake = Path(self.dir.name) / "Live"
+        fake.write_text(f"#!/bin/sh\necho \"$@\" > {out}\necho 'connected in 80 ms, round trip 33.0 ms'\necho '    120  1 «done!\"ok\"»'\n")
+        fake.chmod(0o755)
+        self.api.call = lambda *a, **k: {}
+        agent = agentd.Agent(self.api, fake, "1280x736", launch="direct")
+        agent.outbox = self.outbox
+        base = {"id": "st1", "relay": "r:1", "key": "SECRETKEY", "maxSeconds": 30, "instruction": "x", "kind": "task"}
+        agent.run_live({**base, "pace": [0.5, 3]})
+        self.assertIn('"pace": [0.5, 3]', out.read_text())
+        agent.run_live(base)
+        self.assertNotIn("pace", out.read_text())
+
+
 class BackendDown(ReportCase):
     def test_turns_are_kept_while_the_backend_is_down_and_sent_once_without_duplicates_when_it_is_back(self):
         self.api.up = False

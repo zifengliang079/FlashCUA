@@ -119,6 +119,14 @@ class Loop(unittest.TestCase):
         body = work.upload_body("run7", units(3), self.store, "stopped")
         self.assertEqual((body["workId"], body["reason"], [r["id"] for r in body["results"]]), ("run7", "stopped", ["u1", "u2"]))
 
+    def test_a_pace_is_kept_on_a_model_unit_only_when_it_is_a_valid_range(self):
+        raw = [{"id": "a", "instruction": "x", "pace": [0.5, 3]}, {"id": "b", "instruction": "x", "pace": [3, 0.5]}, {"id": "c", "instruction": "x", "pace": [0, 11]},
+               {"id": "d", "instruction": "x", "pace": "slow"}, {"id": "e", "instruction": "x", "pace": [True, 2]}, {"id": "f", "instruction": "x"}]
+        got = work.clean_units(raw)
+        self.assertEqual(got[0]["pace"], [0.5, 3])
+        for unit in got[1:]:
+            self.assertNotIn("pace", unit)
+
     def test_units_the_backend_sends_are_checked_and_bounded(self):
         raw = [{"id": 1, "instruction": "  a  "}, {"id": "", "instruction": "x"}, {"id": 3, "instruction": ""}, "junk", {"id": 5, "instruction": "y" * 5000, "maxSeconds": 99999}]
         got = work.clean_units(raw)
