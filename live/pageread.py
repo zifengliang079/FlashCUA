@@ -3,6 +3,7 @@
 The backend decides what the text means; this only fetches. No JavaScript runs in the browser (Chrome's "Allow JavaScript from Apple Events" switch is not used):
  - a job page: select-all + copy of the page, read from the clipboard;
  - a page read for its links (a search result page): the page's HTML source (a view-source tab), copied the same way; the backend takes the links out of it;
+ - a job page read with a `link` request also returns one address (the employer's own page for a job found on a board): from the page's own data, or the address a board's redirect ends on. Nothing is clicked and no form is filled in;
  - a page read as data (a job board's results, `data={list and/or key, fields, marker?}`): the same source copy; the page's own JSON (the `__NEXT_DATA__` script, or the text after a `marker` such as window.x["y"]=) is taken out here and only the named fields leave the Mac.
 Copying needs Accessibility for the process that runs osascript and Chrome as the front window. A challenge page ("Just a moment...") is reported as blocked, never as a page. Nothing here raises.
 """
@@ -11,6 +12,7 @@ import random
 import re
 import subprocess
 import time
+from urllib.parse import urlsplit
 
 PAGE_CHARS = 60000                                      # the most text kept of one page
 LINK_CHARS = 400000                                     # a page read for its links (a search result page) carries its source: the links are in it
@@ -23,6 +25,10 @@ DATA_NAME = re.compile(r"^[A-Za-z0-9_.]+$")             # the list path and the 
 DATA_SCRIPT = re.compile(r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
 DATA_MARKER_MAX = 120                                   # a `marker` is the text just before a page's own JSON (window.x["y"]=): printable, one line, only used to search the source, never put in a script
 MISSING = ("no __NEXT_DATA__", "no data marker")         # the reasons that may only mean the copy is still on its way to the clipboard
+LINK_SECONDS = 15                                       # how long a board's redirect may take to leave the board
+LINK_MAX = 2000
+LINK_HOSTS_MAX = 10
+HOST_NAME = re.compile(r"^[a-z0-9-]+(\.[a-z0-9-]+)+$")
 LOAD_SECONDS = 25                                       # how long a page may take to stop loading
 SETTLE_SECONDS = 3                                      # a page that draws itself (a single-page app) gets this long after it says it has loaded
 CHALLENGE_SECONDS = 20                                  # a bot check that clears by itself gets this long
@@ -59,6 +65,29 @@ def data_request(data):
     if marker is not None and not (isinstance(marker, str) and 0 < len(marker) <= DATA_MARKER_MAX and marker.isprintable()): return None
     if path is None and key is None: return None
     return path, list(fields), marker, key
+
+
+def link_request(link):
+    """-> the `link` request of a page unit when it is usable, else None. {path} = where the address is in the page's own __NEXT_DATA__; {url, leave: [hosts]} = open this address and report where it ends once it is on none of these hosts."""
+    if not isinstance(link, dict): return None
+    path, url, leave = link.get("path"), link.get("url"), link.get("leave")
+    if isinstance(path, str) and DATA_NAME.match(path): return {"path": path}
+    if not (isinstance(url, str) and len(url) <= LINK_MAX and re.match(r"^https?://\S+$", url)): return None
+    if not (isinstance(leave, list) and 0 < len(leave) <= LINK_HOSTS_MAX and all(isinstance(h, str) and HOST_NAME.match(h) for h in leave)): return None
+    return {"url": url, "leave": list(leave)}
+
+
+def _on_host(url, hosts):
+    """True when the address is on one of these hosts or under it (smartapply.indeed.com is on indeed.com; notindeed.com is not)."""
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return False
+    return any(host == h or host.endswith("." + h) for h in hosts)
+
+
+def _usable_link(value):
+    return isinstance(value, str) and len(value) <= LINK_MAX and bool(re.match(r"^https?://[^\s/]+\.[^\s]+$", value))
 
 
 def _walk(obj, path):
@@ -120,10 +149,11 @@ def _gap(gap, sleep, rand):
     return seconds
 
 
-def read_page(url, browser="Google Chrome", osa=run_osa, sleep=time.sleep, clock=time.time, clip_read=None, links=False, gap=None, rand=random.uniform, data=None):
+def read_page(url, browser="Google Chrome", osa=run_osa, sleep=time.sleep, clock=time.time, clip_read=None, links=False, gap=None, rand=random.uniform, data=None, link=None):
     """-> {status: done | failed | needs_human, text, reason?}. `osa(script) -> (ok, output)`, the clock and the random gap are passed in so a test needs no Mac.
     links=True returns the page's HTML source after SOURCE_MARK (the links are in it).
-    data={list, fields} returns DATA_MARK + the JSON rows of that list in the page's own data (a job board's results), taken from the page source."""
+    data={list, fields} returns DATA_MARK + the JSON rows of that list in the page's own data (a job board's results), taken from the page source.
+    link={path} or {url, leave} adds `link` (an address) to a page that was read, or `linkError` saying why there is none: a page without its link is still a page."""
     if not re.match(r"^https?://\S+$", str(url or "")):
         return {"status": "failed", "text": "not a usable link"}
     if browser != "Google Chrome":
@@ -159,10 +189,68 @@ def read_page(url, browser="Google Chrome", osa=run_osa, sleep=time.sleep, clock
             return {"status": "failed", "text": f"blocked: the page showed a check ({head[:80]})", "reason": "blocked"}
         if len(text) < MIN_CHARS:
             return {"status": "failed", "text": f"the page gave only {len(text)} characters ({how}); {COPY_HINT}" if not text else f"the page gave only {len(text)} characters ({how})"}
-        return {"status": "done", "text": text[:cap]}
+        out = {"status": "done", "text": text[:cap]}
+        if link is not None:
+            found, error, more = _read_link(url, link_request(link), browser, osa, sleep, clock, clip_read)
+            opened += more
+            out.update({"link": found} if found else {"linkError": error})
+        return out
     finally:
         for _ in range(opened):
             osa(_tab(browser, "close active tab of front window"))              # every tab opened here is closed whatever happened
+
+
+def _read_link(url, request, browser, osa, sleep, clock, clip_read):
+    """(address or None, why there is none, how many tabs were opened)."""
+    if request is None:
+        return None, "not a usable link request", 0
+    follow = "url" in request
+    target = request["url"] if follow else f"view-source:{url}"
+    ok, _ = osa(_tab(browser, f'tell front window to make new tab with properties {{URL:"{_q(target)}"}}'))
+    if not ok:
+        return None, "the link's page could not be opened", 0
+    if follow:
+        found, error = _landed(request["leave"], browser, osa, sleep, clock)
+        return found, error, 1
+    _wait_loaded(browser, osa, sleep, clock)
+    source = _copy_all(osa, sleep, clip_read)
+    value, error = value_from_source(source, request["path"])
+    if value is None and source and MISSING[0] in error:                         # a big page may still be on its way to the clipboard: read it once more
+        sleep(2)
+        value, error = value_from_source((clip_read or _pbpaste)(), request["path"])
+    if value is None:
+        return None, error, 1
+    return (value, None, 1) if _usable_link(value) else (None, "the page's data holds no web address there", 1)
+
+
+def value_from_source(source, path):
+    """(value, error): the one value at `path` in the page's __NEXT_DATA__ script."""
+    found = DATA_SCRIPT.search(source or "")
+    if not found:
+        return None, "no __NEXT_DATA__ script in the page source"
+    try:
+        value = _walk(json.loads(found.group(1)), path)
+    except ValueError:
+        return None, "the __NEXT_DATA__ script is not JSON"
+    return (value, None) if value is not None else (None, f"nothing at {path}")
+
+
+def _landed(leave, browser, osa, sleep, clock):
+    """Where the tab is once it has left these hosts and stopped moving: the same address twice in a row (a redirect can pass through a tracker). Only the address is read: nothing is clicked."""
+    began, last, here = clock(), None, ""
+    while clock() - began < LINK_SECONDS:
+        sleep(1)
+        ok, here = osa(_tab(browser, "return URL of active tab of front window"))
+        here = (here or "").strip() if ok else ""
+        if _usable_link(here) and not _on_host(here, leave):
+            if here == last:
+                return here, None
+            last = here
+        else:
+            last = None
+    if last:
+        return last, None
+    return None, "the board's link did not lead to another site" if _usable_link(here) else "the address of the page could not be read"
 
 
 def _data_result(text, request, sleep, clip_read):

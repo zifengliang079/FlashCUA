@@ -219,6 +219,95 @@ class MarkerRead(unittest.TestCase):
         self.assertIsNotNone(pageread.data_request({"fields": ["a"], "list": "x.y", "marker": MARK}))        # a path and a marker may go together
 
 
+class EmployerLink(unittest.TestCase):
+    """The employer's own address of a job found on a board. The shapes are the real ones: a HiringCafe job page (captured Sept 2026) holds it at props.pageProps.job.apply_url, an Indeed row only has an applystart address that redirects."""
+    CAFE = {"path": "props.pageProps.job.apply_url"}
+    START = "https://www.indeed.com/applystart?jk=dac0cd741dbb51bc"
+    INDEED = {"url": START, "leave": ["indeed.com"]}
+    EMPLOYER = "https://secure2.entertimeonline.com/ta/7612.careers?ShowJob=872606803"
+
+    @staticmethod
+    def job_page(apply_url):
+        job = {"id": "saashr___7612___872606803", "board_token": "7612", "source": "saashr", "apply_url": apply_url, "job_information": {"title": "Engineer"}}
+        return '<html><head><script id="__NEXT_DATA__" type="application/json">' + json.dumps({"props": {"pageProps": {"job": job}}}) + "</script></head><body>" + "x" * 300 + "</body></html>"
+
+    def cafe(self, source, **kw):
+        clips, mac = [BODY] + ([source] if isinstance(source, str) else list(source)), Mac()
+        return read(mac, link=self.CAFE, clip_read=lambda: clips.pop(0) if len(clips) > 1 else clips[0], **kw), mac
+
+    def indeed(self, stops):
+        """`stops` = the addresses the tab shows, one a second (the last one stays)."""
+        class Moving(Mac):
+            def __call__(self, script, timeout=30):
+                if "return URL of active tab" in script:
+                    self.scripts.append(script)
+                    return True, stops.pop(0) if len(stops) > 1 else stops[0]
+                return super().__call__(script, timeout)
+        mac, now = Moving(), [0.0]
+        def sleep(s): now[0] += s
+        return pageread.read_page("https://www.indeed.com/viewjob?jk=dac0cd741dbb51bc", osa=mac, sleep=sleep, clock=lambda: now[0], clip_read=lambda: BODY, link=self.INDEED), mac
+
+    def test_hiringcafe_the_address_comes_from_the_job_pages_own_data(self):
+        out, mac = self.cafe(self.job_page(self.EMPLOYER))
+        self.assertEqual((out["status"], out["link"]), ("done", self.EMPLOYER))
+        self.assertTrue(out["text"].startswith("Senior Front End Developer"))       # the text is still the page's, not its source
+        self.assertEqual(sum("close active tab" in s for s in mac.scripts), 2)
+        self.assertFalse(mac.ran_javascript())
+
+    def test_hiringcafe_a_late_copy_is_read_once_more(self):
+        out, _ = self.cafe(["<html>still copying", self.job_page(self.EMPLOYER)])
+        self.assertEqual(out["link"], self.EMPLOYER)
+
+    def test_a_page_without_its_link_is_still_a_page_and_says_why(self):
+        for source, why in ((self.job_page("/applyclick/abc"), "no web address"), (self.job_page(None), "nothing at props"), ("<html>" + "x" * 300, "no __NEXT_DATA__"),
+                            ('<script id="__NEXT_DATA__">{bad</script>', "not JSON")):
+            out, _ = self.cafe(source)
+            self.assertEqual(out["status"], "done"); self.assertNotIn("link", out); self.assertIn(why, out["linkError"])
+
+    def test_indeed_the_address_is_where_the_redirect_ends_not_a_tracker_on_the_way(self):
+        out, mac = self.indeed([self.START, "https://click.tracker.example.com/r?x=1", "https://acme.wd5.myworkdayjobs.com/job/1", "https://acme.wd5.myworkdayjobs.com/job/1"])
+        self.assertEqual(out["link"], "https://acme.wd5.myworkdayjobs.com/job/1")
+        self.assertTrue(any(self.START in s for s in mac.scripts))
+        self.assertEqual(sum("close active tab" in s for s in mac.scripts), 2)
+        self.assertEqual(sum("keystroke" in s for s in mac.scripts), 1)              # only the copy of the job page: nothing is typed or clicked on the employer's page
+
+    def test_indeed_a_link_that_stays_on_the_board_gives_none_in_the_time_allowed(self):
+        for stay in (self.START, "https://smartapply.indeed.com/beta/indeedapply/form", "https://secure.indeed.com/auth"):
+            out, mac = self.indeed([stay])
+            self.assertEqual(out["status"], "done"); self.assertNotIn("link", out); self.assertIn("did not lead to another site", out["linkError"])
+            self.assertLessEqual(sum("return URL" in s for s in mac.scripts), pageread.LINK_SECONDS + 1)
+        out, _ = self.indeed([""])
+        self.assertIn("could not be read", out["linkError"])
+
+    def test_a_host_that_only_looks_like_the_board_is_another_site(self):
+        self.assertFalse(pageread._on_host("https://notindeed.com/x", ["indeed.com"]))
+        self.assertTrue(pageread._on_host("https://uk.indeed.com/x", ["indeed.com"]))
+
+    def test_a_blocked_page_never_goes_on_to_the_link_and_a_bad_request_opens_nothing(self):
+        mac = Mac(title="Just a moment...")
+        out = read(mac, link=self.INDEED, clip_read=lambda: "Just a moment...")
+        self.assertEqual(out.get("reason"), "blocked"); self.assertFalse(any("applystart" in s for s in mac.scripts))
+        for bad in ({}, {"path": "a b"}, {"url": "javascript:x", "leave": ["indeed.com"]}, {"url": self.START}, {"url": self.START, "leave": []}, {"url": self.START, "leave": ["x y"]}):
+            mac = Mac()
+            self.assertEqual(read(mac, link=bad)["linkError"], "not a usable link request")
+            self.assertEqual(sum("make new tab" in s for s in mac.scripts), 1)
+
+    def test_a_page_read_with_no_link_request_is_as_before(self):
+        self.assertEqual(set(read(Mac())), {"status", "text"})
+
+    def test_the_link_travels_from_the_unit_to_the_upload(self):
+        units = work.clean_units([{"id": "job-1", "kind": "page", "url": "https://hiringcafe.com/job/x", "link": self.CAFE}, {"id": "job-2", "kind": "page", "url": "https://a.com/2", "link": "x"}, {"id": "job-3", "kind": "page", "url": "https://a.com/3"}])
+        self.assertEqual((units[0]["link"], units[1]["link"]), (self.CAFE, {})); self.assertNotIn("link", units[2])
+        replies = {"job-1": {"status": "done", "text": "t", "link": self.EMPLOYER}, "job-2": {"status": "done", "text": "t", "linkError": "y" * 300}, "job-3": {"status": "done", "text": "t"}}
+        with tempfile.TemporaryDirectory() as root:
+            store = work.WorkStore("w2", root)
+            work.run_units(units, {"retries": 0}, store, lambda u: replies[u["id"]], lambda: False, lambda t: None)
+            sent = {r["id"]: r for r in work.upload_body("w2", units, store, "finished")["results"]}
+        self.assertEqual(sent["job-1"]["link"], self.EMPLOYER)
+        self.assertEqual(len(sent["job-2"]["linkError"]), 120)
+        self.assertFalse({"link", "linkError"} & set(sent["job-3"]))
+
+
 class PageUnits(unittest.TestCase):
     def test_a_page_unit_needs_an_http_link_and_keeps_its_kind(self):
         got = work.clean_units([{"id": "p1", "kind": "page", "url": "https://a.com/j/1", "maxSeconds": 90}, {"id": "p2", "kind": "page", "url": "javascript:x"},

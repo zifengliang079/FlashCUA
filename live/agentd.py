@@ -1599,7 +1599,7 @@ class Agent:
 
         def run_unit(unit):
             if unit.get("kind") == "page":                     # a link to read: no model, the page text goes to the backend
-                return pageread.read_page(unit["url"], browser=BROWSERS[0], links=bool(unit.get("links")), gap=unit.get("gap"), data=unit.get("data"))
+                return pageread.read_page(unit["url"], browser=BROWSERS[0], links=bool(unit.get("links")), gap=unit.get("gap"), data=unit.get("data"), link=unit.get("link"))
             result, scrub = self.run_live({**base, "kind": "task", "instruction": unit["instruction"], "maxSeconds": unit["maxSeconds"], **({"pace": unit["pace"]} if unit.get("pace") else {})})
             return {"status": result["status"], "text": scrub(str(result.get("text") or "")), "reason": result.get("reason")}
 

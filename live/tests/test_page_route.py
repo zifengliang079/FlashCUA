@@ -46,6 +46,19 @@ class PageRoute(unittest.TestCase):
         self.assertEqual(read.call_args.kwargs["data"], req)
         self.assertEqual([r["text"] for r in [b for p, b in posted if p.endswith("/work")][0]["results"]], ['---DATA---{"rows":[["a1"]]}'])
 
+    def test_a_link_request_reaches_pageread_and_the_link_is_uploaded(self):
+        req = {"url": "https://www.indeed.com/applystart?jk=dac0cd741dbb51bc", "leave": ["indeed.com"]}
+        posted = []
+        me = SimpleNamespace(stopped=False, api=SimpleNamespace(name="mini"), show=lambda step: step, stop_fields=lambda: {},
+                             post=lambda path, body, retries=1: posted.append((path, body)) or {"ok": True}, finish=lambda step, result, *a: None, run_live=None)
+        read = mock.Mock(return_value={"status": "done", "text": "PAGE", "link": "https://acme.com/jobs/1"})
+        step = {"id": 162, "runId": 150, "kind": "work", "relay": "r", "key": "k", "work": {"workId": "150-pages", "units": [{"id": "job-9", "kind": "page", "url": "https://www.indeed.com/viewjob?jk=dac0cd741dbb51bc", "link": req}], "rules": {"uploadEvery": 3}}}
+        tmp = tempfile.mkdtemp()
+        with mock.patch.object(agentd.pageread, "read_page", read), mock.patch.object(work, "WorkStore", lambda wid: _Real(wid, root=tmp)):
+            agentd.Agent.run_work(me, step)
+        self.assertEqual(read.call_args.kwargs["link"], req)
+        self.assertEqual([r["link"] for p, b in posted if p.endswith("/work") for r in b["results"]], ["https://acme.com/jobs/1"])
+
     def test_agentd_compiles_without_warnings(self):
         with warnings.catch_warnings():
             warnings.simplefilter("error")
