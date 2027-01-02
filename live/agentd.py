@@ -20,6 +20,7 @@ LIVE_CANDIDATE_FULL=1 (give the model the candidate's whole profile, resume text
 The agent also keeps ~/live/endpoint.json, which the Live panel reads, in step with the server: the address while it is ready, no file otherwise.
 """
 import collections
+import datetime
 import json
 import os
 import base64
@@ -40,8 +41,9 @@ from pathlib import Path
 import replycheck                                           # AH-604: the answer format, added to every step's instruction
 import secretspan                                            # AH-604: turns that hold a one-time code are reported by number and time only
 import work                                                  # AH-601: a step of many small browser units, run here and uploaded once
-
 import pageread                                              # AH-601: a page read by its link with no model (the text is sent to the backend, which reads it)
+import formread                                              # AH-600-3: the filled form read back from the page, and the site's confirmation after a submit
+
 ROOT = Path(__file__).resolve().parent.parent
 END = re.compile(r'\b(done|fail)!"((?:[^"\\]|\\.)*)"')
 END_BARE = re.compile(r'«(done|fail)!([^"»][^»]*)»')       # the model sometimes leaves the quotes out: «done!Berlin is the largest.»
@@ -819,6 +821,23 @@ def save_file(url, folder, filename, backend=None):
 save_resume = save_file
 
 
+def application_files(step, folder, saver=None, backend=None):
+    """AH-600-3: the application's OWN resume and cover letter, saved where a file dialog can pick them (never the candidate's own upload). -> the step with `files` set
+    ("Files on this Mac" in the instruction), or the step unchanged when it carries none. A file that cannot be fetched is left out; the server's upload check then fails closed."""
+    given = step.get("applicationFiles") or {}
+    if not given:
+        return step
+    saver = saver or save_file
+    mine = {"label": "This application"}
+    for key in ("resume", "coverLetter"):
+        doc = given.get(key) or {}
+        if doc.get("url") and doc.get("filename"):
+            path = saver(doc["url"], folder / key, doc["filename"], backend)
+            if path:
+                mine[key] = str(path)
+    return {**step, "files": [mine]} if len(mine) > 1 else step
+
+
 JOB_SEARCH = re.compile(r"\bjob[- ]search\b|\b(find|search|look|list|discover)\b[^.]{0,80}\b(jobs?|roles?|positions?|openings?|vacanc\w+)\b", re.I)    # a task that looks for jobs gets the report format below
 URL = re.compile(r"\S+://\S+|\b[\w-]+(\.[\w-]+)+/\S*")                         # a job board's address ("jobs.ashbyhq.com") is not a request to search
 
@@ -1306,6 +1325,69 @@ class TurnReporter:
             self.tick(final=True)
 
 
+def form_too_old(step, now=None):
+    """AH-600-3: a submit step carries when the form was filled (`filledAt`, ISO time) and how long that stays good (`maxAgeMinutes`). Older: nothing is pressed."""
+    when, limit = step.get("filledAt"), step.get("maxAgeMinutes")
+    if not when or not limit:
+        return False
+    try:
+        then = datetime.datetime.fromisoformat(str(when).replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    return (now - then).total_seconds() > float(limit) * 60
+
+
+def probe_report(step, result, browser, reader, send_picture, sleep):
+    """AH-600-3 session probe: after the model moved Next / Back on a multi-step form, reload the page the way a person would and read every field again, so the
+    server learns whether this ATS kept the values. Never reloads while a CAPTCHA is on the page (the challenge would be lost) and never touches Submit."""
+    if reader.captcha_present(browser):
+        return {**result, "status": "needs_human", "reason": "captcha", "partial": True, "text": "The page was not reloaded: a CAPTCHA is on it and a reload would lose the challenge."}
+    if not reader.reload_page(browser):
+        return {**result, "status": "needs_human", "reason": "other", "partial": True, "text": "The page could not be reloaded (is JavaScript from Apple Events allowed in the browser?)."}
+    sleep(4)
+    if reader.session_lost(browser):
+        return {**result, "status": "needs_human", "reason": "session", "partial": True, "text": "After the reload the page asks to sign in again: the session of this form ended."}
+    observed = reader.read_form(browser)
+    if send_picture:
+        data = reader.take_picture()
+        if data:
+            send_picture("filled", formread.picture_body("filled", data))
+    return {**result, "observed": observed or []}
+
+
+def stage3_report(step, result, reader=formread, send_picture=None, sleep=time.sleep):
+    """AH-600-3: the step's result with what the page itself shows. After a fill (`observe`) every field is read back out of the browser, so the server compares what the form
+    holds, never what the small model says it typed; after a submit (`submitOnly`) the page must show the site's own confirmation. When the page cannot be read, or shows no
+    confirmation, the step needs a person: nothing is ever reported as filled or submitted on the model's word."""
+    if result.get("status") != "done" or not (step.get("observe") or step.get("submitOnly")):
+        return result
+    browser = step.get("front") or APPLY_BROWSER
+    if step.get("probe"):
+        return probe_report(step, result, browser, reader, send_picture, sleep)
+
+    def picture(kind):                                         # the page as it stands, for the Slack message: a missing picture never changes the result
+        data = reader.take_picture() if send_picture else None
+        if data:
+            send_picture(kind, formread.picture_body(kind, data))
+
+    if step.get("observe"):
+        picture("filled")
+        observed = reader.read_form(browser)
+        if not observed:
+            return {**result, "status": "needs_human", "reason": "other", "partial": True, "text": "The form could not be read back from the page (is JavaScript from Apple Events allowed in " + browser + "?), so it cannot be checked."}
+        result = {**result, "observed": observed}
+    if step.get("submitOnly"):
+        picture("submitted")
+        confirmation = reader.read_confirmation(browser)
+        if not confirmation and reader.session_lost(browser):                # the form timed out the person: the backend fills it again once
+            return {**result, "status": "needs_human", "reason": "session", "partial": True, "text": "The session of the form ended before it was submitted (sign-in page or a session expired text). Nothing was sent."}
+        if not confirmation:
+            return {**result, "status": "needs_human", "reason": "other", "partial": True, "text": "The page does not show that the application was sent. A person checks the form."}
+        result = {**result, "submitted": True, "confirmation": confirmation}
+    return result
+
+
 def with_trip(result):
     """The result as posted: with the model's round trip and the session in its text, so the Slack message carries them."""
     ms, sid = result.get("roundTripMs"), result.get("sessionId")
@@ -1633,9 +1715,12 @@ class Agent:
         print(f"step {step['id']} ({step['kind']}) claimed, launching Live via {self.launch}", flush=True)
         if self.stopped:                                        # AH-601-11: a stop that came before anything started: nothing starts
             return self.finish(step, self.stop_result())
+        if step.get("submitOnly") and form_too_old(step):
+            return self.finish(step, {"status": "needs_human", "reason": "session", "partial": True, "text": "The form was filled in too long ago for its session to still be good, so Submit was not pressed. It is filled in again first."})
         step, early = self.with_candidate(step)
         if early:
             return self.finish(step, early)
+        step = application_files(step, CANDIDATE_DIR / re.sub(r"\W", "_", str(step["id"])), backend=self.api)
         if self.stopped:
             return self.finish(step, self.stop_result())
         if self.browser and (step.get("clear") or step["kind"] == "clear"):    # the desk is cleared only when an admin says so (or when the model server comes or goes): what a person left on screen stays for the next step
@@ -1694,6 +1779,7 @@ class Agent:
                 result = with_missing(result, [a["label"] for a in clips.queue], "was not pasted")
             if result.get("status") == "done" and not str(result.get("text") or "").strip() and step.get("context"):
                 result = {**result, "text": "Finished, but the model did not say which fields it filled in or left out. Check the form."}
+            result = stage3_report(step, result, send_picture=lambda kind, body: self.post(f"/agent/steps/{step['id']}/shot", body))
             self.finish(step, result, scrub)
         finally:
             if clips:
@@ -1862,7 +1948,7 @@ class Agent:
             print(f"step {step['id']}: {want} is not installed, using {self.browser}", flush=True)
             want = self.browser
         url = str(step.get("jobUrl") or "")
-        if step.get("keepWindow") and url.startswith("https://"):
+        if step.get("keepWindow") and url.startswith("https://") and not step.get("submitOnly") and not step.get("probe"):      # a submit step works on the form already filled in: opening the link again would wipe it
             osa(open_script(want, url), 30)
             time.sleep(2)                                      # let the page start loading before the model takes its first look
         osa(front_script(want), 30)
