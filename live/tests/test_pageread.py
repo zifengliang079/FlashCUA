@@ -159,9 +159,14 @@ class DataRead(unittest.TestCase):
         self.assertEqual(out["status"], "failed"); self.assertIn("Accessibility", out["text"])
 
     def test_an_answer_over_the_limit_fails_and_is_never_cut(self):
-        hits = [{"objectID": "x" * 100} for _ in range(700)]
+        hits = [{"objectID": "x" * 100} for _ in range(2500)]
         out = read(Mac(), data=self.REQ, clip_read=lambda: next_data(hits))
-        self.assertEqual(out["status"], "failed"); self.assertIn("over the limit", out["text"])
+        self.assertEqual(out["status"], "failed"); self.assertIn("over the limit of 200000", out["text"])
+
+    def test_a_list_of_63000_characters_is_read_whole_run_149(self):
+        hits = [{"objectID": "x" * 100} for _ in range(560)]                       # run 149: 63,471 characters failed at the old limit of 60,000
+        out = read(Mac(), data=self.REQ, clip_read=lambda: next_data(hits))
+        self.assertEqual(out["status"], "done"); self.assertGreater(len(out["text"]), 60000)
 
     def test_a_challenge_page_is_blocked(self):
         out = read(Mac(title="Just a moment..."), data=self.REQ)

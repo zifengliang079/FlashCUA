@@ -19,6 +19,7 @@ STATUSES = ("done", "failed", "needs_human", "skipped")
 UNIT_TEXT = 4000
 LINK_TEXT = 400000                                      # a `page` unit that asks for its links (a search page) may return its source
 PAGE_TEXT = 60000                                       # a `page` unit (a link to read, no model) returns the page text
+DATA_TEXT = 200000                                      # a `page` unit with `data` returns the JSON of a list read (pageread.DATA_CHARS, the backend's dataTextMax): cut JSON cannot be read
 
 
 def folder_of(work_id):
@@ -152,7 +153,7 @@ def run_units(units, rules, store, run_unit, stopped, progress, clock=time.time,
             if status == "failed" and attempts <= retries and not stopped():
                 continue
             break
-        row = {"id": unit["id"], "status": status if status in STATUSES else "failed", "text": str(done.get("text") or "")[:(LINK_TEXT if unit.get("links") else PAGE_TEXT) if unit.get("kind") == "page" else UNIT_TEXT],
+        row = {"id": unit["id"], "status": status if status in STATUSES else "failed", "text": str(done.get("text") or "")[:(LINK_TEXT if unit.get("links") else DATA_TEXT if "data" in unit else PAGE_TEXT) if unit.get("kind") == "page" else UNIT_TEXT],
                "seconds": round(clock() - started, 1), "startedAt": started, "endedAt": clock(), "attempts": attempts}
         if done.get("reason"):
             row["reason"] = str(done["reason"])[:40]

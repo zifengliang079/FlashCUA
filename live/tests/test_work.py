@@ -113,6 +113,15 @@ class Loop(unittest.TestCase):
         self.assertEqual(flushed, [])
         self.assertEqual([work.upload_every({"uploadEvery": n}) for n in (0, 1, 5, 99, "5", True, None)], [0, 1, 5, 20, 0, 0, 0])
 
+    def test_a_data_unit_keeps_its_whole_text_up_to_200000_and_a_plain_page_is_cut_at_60000(self):
+        big = "x" * 150000
+        page = [{"id": "u1", "kind": "page", "url": "https://a.com/x", "instruction": "", "maxSeconds": 90}]
+        self.go(page, lambda u: {"status": "done", "text": big})
+        self.assertEqual(len(self.store.results()["u1"]["text"]), 60000)
+        store = work.WorkStore("run8", root=self.tmp.name)
+        work.run_units([{**page[0], "data": {"list": "a.b"}}], {}, store, lambda u: {"status": "done", "text": big}, lambda: False, lambda t: None)
+        self.assertEqual(len(store.results()["u1"]["text"]), 150000)
+
     def test_a_flush_that_raises_never_stops_the_reading(self):
         def boom():
             raise RuntimeError("no network")

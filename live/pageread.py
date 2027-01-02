@@ -17,7 +17,7 @@ LINK_CHARS = 400000                                     # a page read for its li
 SOURCE_MARK = "<!--source-->"                           # the text is the page's HTML source: the backend takes the links out of it
 GAP_MAX_SECONDS = 10
 DATA_MARK = "---DATA---"                                # after it: the JSON {"rows": [[...]]} of a `data` read
-DATA_CHARS = 60000                                      # the most a data read may return: cut JSON cannot be read, so a bigger answer fails instead
+DATA_CHARS = 200000                                     # the most a data read may return (run 149: HiringCafe's list was 63,471): cut JSON cannot be read, so a bigger answer fails instead; the same value as work.DATA_TEXT and the backend's dataTextMax
 DATA_FIELDS_MAX = 20
 DATA_NAME = re.compile(r"^[A-Za-z0-9_.]+$")             # the list path and the field names: letters, digits, "_" and "." only
 DATA_SCRIPT = re.compile(r'<script[^>]*\bid="__NEXT_DATA__"[^>]*>(.*?)</script>', re.S)
